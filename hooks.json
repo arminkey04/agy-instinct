@@ -1,0 +1,50 @@
+{
+  "native-instinct-engine": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -X utf8 instinct/instinct_hook.py session-start || python3 -X utf8 instinct/instinct_hook.py session-start",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -X utf8 instinct/instinct_hook.py pre-invocation || python3 -X utf8 instinct/instinct_hook.py pre-invocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -X utf8 instinct/instinct_hook.py pre-tool || python3 -X utf8 instinct/instinct_hook.py pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -X utf8 instinct/instinct_hook.py post-tool || python3 -X utf8 instinct/instinct_hook.py post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -X utf8 instinct/instinct_hook.py stop || python3 -X utf8 instinct/instinct_hook.py stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

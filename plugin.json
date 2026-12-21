@@ -1,0 +1,21 @@
+{
+  "name": "agy-instinct",
+  "displayName": "AGY Instinct (4-Layer Memory & Guards)",
+  "version": "0.2.0",
+  "description": "Zero-dependency 4-layer SQLite instinct memory engine for Antigravity: auto-initialized isolated per-project DBs, domain-indexed global memory with proactive brief skill, GateGuard, Hookify, and PreToolUse + Stop chat code-block hard-guards.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "arminkey04",
+    "url": "https://github.com/arminkey04"
+  },
+  "homepage": "https://github.com/arminkey04/agy-instinct",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arminkey04/agy-instinct.git"
+  },
+  "suggestedPrompts": [
+    "Run an instinct pre-flight brief for this project and our current tech stack",
+    "Show all isolated project memory databases and global domains",
+    "Record this root-caused mistake as a hard-guard instinct"
+  ]
+}
