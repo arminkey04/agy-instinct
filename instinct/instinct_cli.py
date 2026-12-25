@@ -12,7 +12,7 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-from project_store import ProjectMemoryManager, sanitize_project_slug  # noqa: E402
+from project_store import ProjectMemoryManager, resolve_project_identity, sanitize_project_slug  # noqa: E402
 from reflex import handle_pre_invocation, handle_pre_tool  # noqa: E402
 from store import DEFAULT_DB_PATH, InstinctStore, _is_generic_trigger, _split_csv  # noqa: E402
 
@@ -79,6 +79,17 @@ def cmd_status(store: InstinctStore, args: argparse.Namespace) -> int:
 
 
 def cmd_add(store: InstinctStore, args: argparse.Namespace) -> int:
+    raw_tr = (args.triggers or "").strip()
+    if raw_tr and "," not in raw_tr and (len(raw_tr.split()) >= 5 or len(raw_tr) > 30):
+        print(
+            "[ERR] --triggers must be comma-separated keywords (not a prose sentence). "
+            "Example: --triggers 'Wails v2,OnStartup,WebSocket,stream config'"
+        )
+        return 2
+    if args.hard_guard and not (args.guard_regex or "").strip():
+        print("[ERR] --hard-guard requires a non-empty --guard-regex (phantom hard-guards are rejected).")
+        return 2
+
     target, norm_scope, label = _resolve_target_store(
         store, project=getattr(args, "project", ""), scope=args.scope, create_project=True
     )
@@ -98,10 +109,7 @@ def cmd_add(store: InstinctStore, args: argparse.Namespace) -> int:
         evidence=args.evidence,
     )
     print(f"[SAVED -> {label}] {inst.id} (scope={inst.scope}, conf={inst.confidence:.2f}, hard_guard={inst.hard_guard})")
-    raw_tr = (args.triggers or "").strip()
-    if raw_tr and "," not in raw_tr and " " in raw_tr and len(raw_tr) > 24:
-        print("[WARN] --triggers looks like a sentence/space-separated list rather than comma-separated keywords.")
-    elif norm_scope == "global":
+    if norm_scope == "global":
         parts = _split_csv(raw_tr)
         if parts and all(_is_generic_trigger(p) for p in parts):
             print("[WARN] All triggers are generic words; add >=1 specific tool/library/domain anchor keyword for accurate recall.")
@@ -187,20 +195,55 @@ def cmd_domains(store: InstinctStore) -> int:
 
 
 def cmd_recall(store: InstinctStore, args: argparse.Namespace) -> int:
+    ws_paths = args.workspace or []
+    cwd = args.cwd or ""
     payload = {
         "conversationId": "",
         "lastUserInput": args.text,
-        "workspacePaths": args.workspace or [],
-        "cwd": args.cwd or "",
+        "workspacePaths": ws_paths,
+        "cwd": cwd,
     }
-    scored = store.recall(
-        user_text=args.text,
-        workspace_paths=args.workspace or [],
-        active_projects=[Path(p).name for p in (args.workspace or [])],
+    from reflex import _extract_salient_recall_text
+
+    salient_text = _extract_salient_recall_text(args.text)
+    ident = resolve_project_identity(ws_paths, cwd)
+    mgr = ProjectMemoryManager(store)
+    proj_slug = ident[0] if ident else ""
+    if not proj_slug or mgr.open_project_db(proj_slug) is None:
+        existing_ident = mgr.resolve_existing_project_for_paths(ws_paths, cwd)
+        if existing_ident is not None:
+            proj_slug = existing_ident[0]
+    pstore = mgr.open_project_db(proj_slug) if proj_slug else None
+    scored_g = store.recall(
+        user_text=salient_text,
+        workspace_paths=ws_paths,
+        active_projects=(proj_slug,) if proj_slug else (),
         conversation_id="",
         top_k=args.top_k,
+        min_confidence=0.45,
         mark_injected=False,
     )
+    scored_p = (
+        pstore.recall(
+            user_text=salient_text,
+            workspace_paths=ws_paths,
+            active_projects=(proj_slug,),
+            conversation_id="",
+            top_k=args.top_k,
+            min_confidence=0.45,
+            mark_injected=False,
+        )
+        if pstore is not None
+        else []
+    )
+    by_id = {it.instinct.id: it for it in scored_p}
+    for it in scored_g:
+        by_id.setdefault(it.instinct.id, it)
+    scored = sorted(
+        by_id.values(),
+        key=lambda s: (s.score, s.instinct.confidence, s.instinct.hits),
+        reverse=True,
+    )[: args.top_k]
     if not scored:
         print("(No instincts triggered for this input — 0 tokens injected.)")
         return 0

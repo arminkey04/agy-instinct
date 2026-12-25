@@ -23,6 +23,7 @@ from store import (
     _is_generic_trigger,
     _split_csv,
     _trigger_matches,
+    _trigger_tier,
 )
 
 PROJECTS_SUBDIR = "projects"
@@ -277,6 +278,53 @@ class ProjectMemoryManager:
             return None
         return InstinctStore(path)
 
+    def resolve_existing_project_for_paths(
+        self,
+        workspace_paths: Sequence[str] = (),
+        cwd: str = "",
+    ) -> Optional[Tuple[str, str]]:
+        """Match nested non-git paths (e.g. D:\\MINECRAFT\\server\\mods) against existing L2 project DBs."""
+        if not self.projects_dir.is_dir():
+            return None
+        candidates = [p for p in list(workspace_paths) + ([cwd] if cwd else []) if isinstance(p, str) and p.strip()]
+        if not candidates:
+            return None
+
+        existing_slugs = {f.stem.lower(): f for f in self.projects_dir.glob("*.db")}
+        if not existing_slugs:
+            return None
+
+        # 1. Exact/descendant match against registered project_meta.root_path (longest prefix wins)
+        best_match: Optional[Tuple[int, str, str]] = None
+        for slug_lower, db_file in existing_slugs.items():
+            meta = _read_project_meta(InstinctStore(db_file))
+            root_raw = str(meta.get("root_path") or "").strip()
+            if not root_raw:
+                continue
+            root_norm = root_raw.replace("\\", "/").rstrip("/").lower()
+            for raw in candidates:
+                cand_norm = raw.strip().replace("\\", "/").rstrip("/").lower()
+                if cand_norm == root_norm or cand_norm.startswith(root_norm + "/"):
+                    if best_match is None or len(root_norm) > best_match[0]:
+                        best_match = (len(root_norm), db_file.stem, root_raw)
+        if best_match is not None:
+            return best_match[1], best_match[2]
+
+        # 2. Ancestor directory segment match (walks up nested path like D:\MINECRAFT\server\mods -> minecraft)
+        for raw in candidates:
+            p = Path(raw.strip())
+            if _is_excluded_path(p):
+                continue
+            cur = p
+            for _ in range(6):
+                seg_slug = sanitize_project_slug(cur.name)
+                if seg_slug and seg_slug in existing_slugs:
+                    return existing_slugs[seg_slug].stem, str(cur)
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+        return None
+
     def list_project_dbs(self) -> List[Dict[str, Any]]:
         if not self.projects_dir.is_dir():
             return []
@@ -370,23 +418,16 @@ class ProjectMemoryManager:
         return self.global_store.domain_catalog(scope_filter="global")
 
     def extract_domain_tokens(self, text: str) -> List[str]:
-        """Extract ONLY high-specificity global domain / anchor tech tokens from text."""
+        """Extract high-specificity global domain & Tier-3 anchor tech tokens from text."""
         if not text:
             return []
         lower = text.lower()
         vocab: Set[str] = set()
         for row in self.global_domain_catalog():
             dom = row["domain"].lower().strip()
-            if len(dom) >= 3 and dom not in GENERIC_STOP_TOKENS and not _is_generic_trigger(dom):
+            if len(dom) >= 3 and dom not in GENERIC_STOP_TOKENS and _trigger_tier(dom) >= 2:
                 vocab.add(dom)
-            for part in re.split(r"[-_/]+", dom):
-                if (
-                    len(part) >= 4
-                    and part not in GENERIC_STOP_TOKENS
-                    and not _is_generic_trigger(part)
-                ):
-                    vocab.add(part)
-        # Include ONLY specific anchor ASCII triggers (>=4 chars) from active global rules
+        # Include ONLY Tier-3 specific anchor ASCII triggers (>=4 chars) from active global rules
         with self.global_store._connect() as conn:
             for r in conn.execute(
                 "SELECT triggers FROM instincts WHERE archived = 0 AND scope = 'global'"
@@ -396,7 +437,7 @@ class ProjectMemoryManager:
                     if (
                         len(tl) >= 4
                         and tl not in GENERIC_STOP_TOKENS
-                        and not _is_generic_trigger(tl)
+                        and _trigger_tier(tl) == 3
                         and _ASCII_TOKEN_RE.fullmatch(tl)
                     ):
                         vocab.add(tl)
@@ -406,6 +447,27 @@ class ProjectMemoryManager:
             if _trigger_matches(lower, tok):
                 found.append(tok)
         return found
+
+    def count_distinct_domains_for_tokens(self, tokens: Sequence[str]) -> int:
+        """Return number of distinct global domains matched by ``tokens`` (detects multi-domain audits/overviews)."""
+        if not tokens:
+            return 0
+        matched = self.global_store.query_by_topics(tokens, scope_filter="global", limit=50)
+        # Group related domains like colab + colab-comfyui + comfyui + gpu-deploy into coarse families
+        families: Set[str] = set()
+        for inst in matched:
+            dom = inst.domain.lower()
+            if any(k in dom for k in ("colab", "comfyui", "gpu")):
+                families.add("colab-gpu-comfyui")
+            elif dom.startswith("windows"):
+                families.add("windows")
+            elif dom.startswith("frontend"):
+                families.add("frontend")
+            elif dom.startswith("linux"):
+                families.add("linux")
+            else:
+                families.add(dom)
+        return len(families)
 
     def list_all_hard_guards(
         self,

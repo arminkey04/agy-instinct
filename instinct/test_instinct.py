@@ -377,10 +377,12 @@ def test_stop_gate_prevents_silent_skipping() -> None:
         s_after = handle_stop(store, {"conversationId": "c_err", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
         assert s_after["decision"] == "allow", s_after
 
-        # 4. Structural same-file rework (2nd edit to same script, completely phrase-independent!) -> Stop blocks until ack/add
+        # 4. Structural same-file rework (3rd edit to same prod script within one turn) -> Stop blocks until ack/add
         handle_post_tool(store, {"conversationId": "c_rw", "toolCall": {"name": "write_file", "args": {"Path": "D:/setup.sh", "Content": "v1"}}, "error": ""})
         assert handle_stop(store, {"conversationId": "c_rw", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})["decision"] == "allow"
         handle_post_tool(store, {"conversationId": "c_rw", "toolCall": {"name": "edit_file", "args": {"Path": "D:/setup.sh", "Replacement": "v2"}}, "error": ""})
+        assert handle_stop(store, {"conversationId": "c_rw", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})["decision"] == "allow"
+        handle_post_tool(store, {"conversationId": "c_rw", "toolCall": {"name": "edit_file", "args": {"Path": "D:/setup.sh", "Replacement": "v3"}}, "error": ""})
         assert handle_stop(store, {"conversationId": "c_rw", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})["decision"] == "continue"
         store.ack_pending_lesson("c_rw", "Iterative refactor, no bug root cause")
         assert handle_stop(store, {"conversationId": "c_rw", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})["decision"] == "allow"
@@ -710,14 +712,28 @@ def test_delivery_gate_disk_complex_task_and_promote_doctor() -> None:
         s2 = handle_stop(store, {"conversationId": "c_disk", "terminationReason": "NO_TOOL_CALL", "_test_disk_free_gb": 10})
         assert s2["decision"] == "allow", s2
 
-        # 2. Complex task (>=4 distinct code files) arms Stop-gate
+        # 2. Clean 4-file feature with zero errors MUST NOT falsely trigger complex_task Stop-gate
         for i in range(4):
             handle_post_tool(
                 store,
                 {"conversationId": "c_cplx", "toolCall": {"name": "edit_file", "args": {"Path": f"D:/proj/m{i}.py", "Replacement": "x=1"}}, "error": ""},
             )
         sc = handle_stop(store, {"conversationId": "c_cplx", "terminationReason": "NO_TOOL_CALL", "_test_disk_free_gb": 100})
-        assert sc["decision"] == "continue" and "complex_task" in sc["reason"], sc
+        assert sc["decision"] == "allow", sc
+
+        # 2b. Secret redaction in run_command_error observations & pending_lessons
+        handle_post_tool(
+            store,
+            {
+                "conversationId": "c_sec",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "$env:SHD02_PW = 'SuperSecret123'; deploy.exe"}},
+                "error": "Command exited with code 1: auth failed for https://admin:TopSecret@host.local",
+            },
+        )
+        obs = store.recent_observations(limit=1)
+        assert obs and "SuperSecret123" not in obs[0]["summary"] and "TopSecret" not in obs[0]["summary"], obs
+        pend = store.check_unresolved_lesson("c_sec")
+        assert pend and "SuperSecret123" not in pend["snippet"] and "<REDACTED>" in pend["snippet"], pend
 
         # 3. Promote + projects summary + doctor audit
         store.upsert(instinct_id="proj-rule", scope="project:demo", domain="py", triggers="foo", action="Do bar", confidence=0.9)
@@ -1317,18 +1333,18 @@ def test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain()
             store,
             {
                 "conversationId": "c_comfy_flow",
-                "lastUserInput": "我在搞 ComfyUI",
+                "lastUserInput": "我在搞 ComfyUI custom_nodes",
                 "workspacePaths": [],
             },
         )
         assert len(out_comfy_1["injectSteps"]) == 1 and "comfyui-migrate-nodes" in out_comfy_1["injectSteps"][0]["systemMessage"]["systemMessage"]
 
-        # Add a second ComfyUI rule and verify carried 'comfyui' anchor + fresh weak '迁移' recalls it
+        # Add a second ComfyUI rule and verify carried 'comfyui' anchor + fresh cues recall it
         store.upsert(
             instinct_id="comfyui-second-rule",
             scope="global",
             domain="comfyui",
-            triggers="ComfyUI,迁移",
+            triggers="ComfyUI,迁移,重建",
             action="Verify ComfyUI checkpoint paths when migrating.",
             confidence=0.90,
         )
@@ -1336,7 +1352,7 @@ def test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain()
             store,
             {
                 "conversationId": "c_comfy_flow",
-                "lastUserInput": "现在要把它迁移到另一台机器",
+                "lastUserInput": "现在要把它迁移重建到另一台机器",
                 "workspacePaths": [],
             },
         )
@@ -1394,10 +1410,56 @@ def test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain()
         # 7. Writing to an L2 project DB resolves Stop-gate even when workspacePaths is empty
         handle_post_tool(store, {"conversationId": "c_nows_l2", "toolCall": {"name": "edit_file", "args": {"Path": "D:/x/a.py", "Replacement": "1"}}, "error": ""})
         handle_post_tool(store, {"conversationId": "c_nows_l2", "toolCall": {"name": "edit_file", "args": {"Path": "D:/x/a.py", "Replacement": "2"}}, "error": ""})
+        handle_post_tool(store, {"conversationId": "c_nows_l2", "toolCall": {"name": "edit_file", "args": {"Path": "D:/x/a.py", "Replacement": "3"}}, "error": ""})
         other_proj, _ = mgr.ensure_project_db("agy-instinct")
         other_proj.upsert(instinct_id="l2-fix", scope="project:agy-instinct", domain="recall", triggers="PreInvocation", action="Keep gate tight.", confidence=0.9)
         st_l2 = handle_stop(store, {"conversationId": "c_nows_l2", "workspacePaths": [], "terminationReason": "NO_TOOL_CALL", "_test_disk_free_gb": 100})
         assert st_l2["decision"] == "allow", f"L2 project DB write should clear Stop-gate without workspacePaths: {st_l2}"
+
+        # 8. Red-team regression: re: uppercase escapes (\S), explicit topic pivot clearing L1,
+        # nested non-git subdir resolving enclosing L2 DB, and Bearer/BotID/quoted-space secret redaction
+        store.upsert(
+            instinct_id="re-nonspace-check",
+            scope="global",
+            domain="regex-edge",
+            triggers=r"re:err_\S+_fatal",
+            action="Handle non-empty err token.",
+            confidence=0.9,
+        )
+        assert handle_pre_invocation(store, {"conversationId": "c_re1", "lastUserInput": "err_ _fatal", "workspacePaths": []})["injectSteps"] == []
+        out_re = handle_pre_invocation(store, {"conversationId": "c_re2", "lastUserInput": "err_disk0_fatal", "workspacePaths": []})
+        assert out_re["injectSteps"] and "re-nonspace-check" in out_re["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Topic pivot clears carried L1 session context so weak words don't ghost-resurrect old stack
+        handle_pre_invocation(store, {"conversationId": "c_piv", "lastUserInput": "我在Colab上跑ComfyUI custom_nodes", "workspacePaths": []})
+        handle_pre_invocation(store, {"conversationId": "c_piv", "lastUserInput": "换个话题，写一个Rust命令行工具", "workspacePaths": []})
+        out_piv = handle_pre_invocation(store, {"conversationId": "c_piv", "lastUserInput": "把脚本迁移重建到另一台机器", "workspacePaths": []})
+        assert out_piv["injectSteps"] == [], f"Stale session context leaked after topic pivot: {out_piv}"
+
+        # Nested non-git subdir resolves enclosing registered L2 DB (e.g. D:/mc/server/mods -> minecraft)
+        nested_mods = mc_dir / "server" / "mods"
+        out_nested = handle_pre_invocation(
+            store,
+            {"conversationId": "c_nested", "lastUserInput": "satisfying_buttons RegistryObject crash", "workspacePaths": [str(nested_mods)]},
+        )
+        assert out_nested["injectSteps"] and "forge-keep-registry-mods" in out_nested["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Secret redaction covers Bearer JWT, space-delimited BotID, JSON password, and quoted spaces
+        handle_post_tool(
+            store,
+            {
+                "conversationId": "c_sec2",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "$env:SHD02_PW = 'My Secret Pass 123'; curl -H 'Authorization: Bearer SecretJWT999' --bot-id BotTokenABC123"},
+                },
+                "error": 'Command exited with code 22: {"password": "JsonPass777"} BotID BotTokenABC123',
+            },
+        )
+        pend2 = store.check_unresolved_lesson("c_sec2")
+        assert pend2 is not None
+        for leaked in ("My Secret Pass 123", "SecretJWT999", "BotTokenABC123", "JsonPass777"):
+            assert leaked not in pend2["snippet"], f"Secret {leaked!r} leaked into pending_lesson: {pend2}"
 
 
 def main() -> int:

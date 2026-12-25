@@ -24,6 +24,7 @@ def _cli_invocation() -> str:
 
 from gateguard import (
     evaluate_gateguard,
+    is_readonly_command,
     is_sensitive_path,
     mark_path_gated,
     record_investigation,
@@ -34,64 +35,141 @@ from output_guard import (
     read_current_turn_assistant_text,
     read_latest_assistant_after_step,
 )
-from project_store import ProjectMemoryManager, resolve_project_identity
-from store import InstinctStore, _split_csv
+from project_store import (
+    ProjectMemoryManager,
+    _is_excluded_path,
+    resolve_project_identity,
+    sanitize_project_slug,
+)
+from store import InstinctStore, _is_noise_error_sig, _split_csv
 
 MAX_INJECTED_CHARS = 900
 DEFAULT_TOP_K = 3
 RECURRING_OBS_THRESHOLD = 3
 DISK_CRIT_GB = 15
-COMPLEX_TASK_FILE_THRESHOLD = 4
+SAME_TURN_REWORK_THRESHOLD = 3
 DOC_AND_META_EXTENSIONS = {".md", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".lock"}
 RUNNABLE_SCRIPT_EXTENSIONS = {".py", ".ps1", ".sh", ".bat", ".cmd", ".js", ".ts", ".go", ".rb"}
 README_EXEMPT_DIR_SEGMENTS = {".gemini", "scratch", "tmp", "temp", "tests", "test", "__pycache__", "node_modules", ".venv", "venv"}
+REWORK_EXEMPT_DIR_SEGMENTS = {
+    ".gemini", "scratch", "tmp", "temp", "teamwork_tmp", "tests", "test", "__tests__", "__pycache__",
+}
 
 CORRECTION_INTENT_RE = re.compile(
-    r"别再|(?<!要)不要再|下次注意|踩坑|教训|记一下|记住这个|写进.{0,8}(?:记忆|instinct)"
-    r"|犯.{0,4}错|错了.{0,12}(?:应该|得|要)|不对.{0,12}(?:应该|得|要)"
-    r"|don'?t\s+do\s+that\s+again|lesson\s+learned|remember\s+this\s+(?:mistake|lesson|pitfall)",
+    r"别再(?!报错|出错|失败|卡)|(?<!要)不要再(?!等|加|改新)"
+    r"|下次注意|(?:记录|记住|写进|沉淀|总结).{0,6}踩坑|踩.{0,2}坑了|刚踩的坑"
+    r"|教训|记一下(?:这个|这次)?(?:教训|坑|错|规则|别再)|记住这个"
+    r"|(?:把|将|请|要|应该|需要|下次|直接).{0,10}写进.{0,8}(?:记忆|instinct)(?!的是不是|的一些|有没有|是否)"
+    r"|犯.{0,4}错|错了.{0,12}(?:应该|得|要)"
+    r"|(?<!如果)(?<!校验)(?<!格式)(?<!参数)(?<!类型)(?<!值)不对.{0,12}(?:应该|得|要)(?![^。！？\n]{0,20}[?？])"
+    r"|don'?t\s+do\s+that\s+again|lesson\s+learned|remember\s+this\s+(?:mistake|lesson|pitfall)|never\s+do\s+that\s+again",
     re.IGNORECASE,
 )
 
 # Cross-domain structural pre-flight gates (domain-agnostic, zero-LLM).
 CONTINUOUS_OPS_RE = re.compile(
-    r"监控|保活|巡检|定时.{0,6}(?:跑|查|执行|监控)|防.{0,4}(?:杀|掉|断|死|崩)|不被杀|避免.{0,4}被杀|一直跑|挂机|无人值守"
-    r"|\b(?:watchdog|keepalive|unattended|auto[- ]?heal)\b"
+    r"(?:写|做|加|跑|搭|设|配|用|怎么|如何).{0,6}(?:后台|定时|自动|持续|保活)?监控(?!图表|页面|面板|大盘|指标|折线)"
+    r"|监控.{0,6}(?:服务|进程|状态|保活|脚本|告警|防|避免)(?!图表|页面|面板|大盘|指标|折线)"
+    r"|保活|巡检|定时.{0,6}(?:跑|查|执行|监控|扫)|每(?:小时|天|日|周|分钟|\d+分钟|\d+小时).{0,8}(?:扫|查|跑|执行|同步|编译|检)|每隔\d+.{0,8}(?:扫|查|跑|执行|检)"
+    r"|防.{0,4}(?:被杀|杀掉|掉线|断连|断掉|闲置回收|回收)|不被杀|避免.{0,6}(?:被杀|掉线|回收|断连)"
+    r"|一直跑(?!不完|不通|不动|不起来|报错|失败)|挂机|无人值守"
+    r"|\b(?:watchdog|keepalive|unattended|auto[- ]?heal|auto[- ]?restart)\b"
+    r"|\b(?:cron(?:job|\s+job)?|systemd\s+timer)\b"
     r"|\bmonitor(?:ing)?\s+(?:the\s+|this\s+|my\s+|our\s+|a\s+)?(?:service|server|process|job|task|daemon|container|gpu|pod|cluster|runtime|endpoint|health|uptime|logs?|status|app)\b"
-    r"|\b(?:service|server|process|health|uptime|continuous|background|system)\s+monitor(?:ing)?\b"
-    r"|\bprevent\b.{0,24}\b(?:kill|drop|timeout|die)\b",
+    r"|\b(?:service|server|process|health|uptime|continuous|background|system)\s+monitor(?:ing)?\b(?!\s+(?:unit\s+)?test)"
+    r"|\bprevent\b.{0,24}\b(?:kill|drop|timeout|die|reclaim)\b",
     re.IGNORECASE,
 )
 
 NATIVE_FIRST_RE = re.compile(
-    r"(?:怎么|如何).{0,14}(?:网页|浏览器|连上去|连上|连接|接入|进入|挂载|bridge|tunnel)"
-    r"|隧道|端口转发|反代|proxy\s*bridge"
-    r"|\b(?:connect|attach)\s+to\b.{0,24}\b(?:browser|web|runtime|server|session|container)\b",
+    r"(?:怎么|如何).{0,16}(?:在浏览器里?(?:打开|访问|连上|连上去|使用)|连上去|接入.{0,6}(?:容器|运行时|远程|colab|服务)|挂载.{0,6}(?:云盘|远程|drive|gpfs|nfs)|bridge|tunnel)"
+    r"|隧道|端口转发|port[- ]?forward|反代|反向代理|proxy\s*bridge"
+    r"|\b(?:connect|attach)\s+to\b.{0,24}\b(?:browser|web\s*ui|runtime|container|remote\s+server|colab)\b",
     re.IGNORECASE,
 )
 
 MACHINE_TRACEBACK_RE = re.compile(
-    r"(Traceback \(most recent call last\)|(?:Value|Runtime|Type|Key|Attribute|Import|ModuleNotFound|FileNotFound|Permission|CUDA|OSError|Assertion)Error\b"
-    r"|\[ERROR\]|Exception during processing|exit code [1-9]|No module named\b|OOM|out of memory)",
+    r"(Traceback \(most recent call last\)|File \"[^\"]+\", line \d+"
+    r"|(?:^|\n)\s*[A-Za-z0-9_.$]*(?:Value|Runtime|Type|Key|Attribute|Import|ModuleNotFound|FileNotFound|Permission|CUDA|OS|Assertion|NullPointer|NoSuchField|OutOfMemory|Syntax|Timeout|JSONDecode|ConnectionRefused)(?:Error|Exception):\s*\S"
+    r"|\[ERROR\]\s+\S|Exception during processing|No module named\s+['\"]?\S|CUDA out of memory|error TS\d+:|npm ERR!|panic:\s+\S|Segmentation fault)",
+    re.IGNORECASE,
+)
+
+ADOPT_PROPOSAL_RE = re.compile(
+    r"(?:方案[一二三四五六七八九1-9]|(?:就|按|照|用|选)(?:这个|那个|刚才|上面|第[一二三四五1-9]|方案)"
+    r"|写启动脚本|按.*来|照这个|开始实施|就这么干"
+    r"|\b(?:option\s*[1-9]|go\s+with\s+(?:that|this|option)|use\s+that\s+plan)\b)",
+    re.IGNORECASE,
+)
+
+DECLINE_OR_PIVOT_RE = re.compile(
+    r"不用了|不需要|算了|先不|取消|跳过|换个话题|另外一[个件]|提交推送|改动提交|git\s+(?:commit|push)",
+    re.IGNORECASE,
+)
+
+TOPIC_PIVOT_RE = re.compile(
+    r"换个话题|另外一[个件]|新问题|无关问题|\bswitch(?:ing)?\s+topics?\b|\bunrelated\s+question\b",
+    re.IGNORECASE,
+)
+
+_SECRET_REDACT_RE = re.compile(
+    r"((?:\$env:)?[A-Za-z0-9_]*(?:PW|PASS|PASSWORD|SECRET|TOKEN|API_KEY|ACCESS_KEY|BOT_?ID|COOKIE)[A-Za-z0-9_]*\s*=\s*)(?:'[^']*'|\"[^\"]*\"|[^'\"\s;]+)"
+    r"|(\"(?:password|passwd|secret|token|api_?key|access_?key|bot_?id)\"\s*:\s*)\"[^\"]*\""
+    r"|(\bBearer\s+)[A-Za-z0-9._~+/-]{8,}=*"
+    r"|((?:--bot-?id|\bBotID)\s+)(?:'[^']*'|\"[^\"]*\"|[A-Za-z0-9_.-]{6,})"
+    r"|([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)",
     re.IGNORECASE,
 )
 
 _LOG_DUMP_LINE_RE = re.compile(
     r"^(?:\t|\s+at\s+\S|\s+\.\.\.\s+\d+\s+more\b|\s+File\s+\"[^\"]+\",\s+line\s+\d+"
+    r"|\s*\[\s*\d+\.\d+\]\s+"
     r"|\s*\[?\d{2,4}[-/:]\d{2}[-/:]\d{2}(?:[T\s]\d{2}:\d{2})?"
-    r"|\s*Stacktrace:|[^\n]*\|[^\n]*\|[^\n]*\|)",
+    r"|\s*Stacktrace:|[^\n]*\|[^\n]*\|[^\n]*\|"
+    r"|\s*#\d+\s+\[|\s*[A-Za-z0-9_.-]+==[0-9][^\s]*\s*$)",
+    re.IGNORECASE,
+)
+
+_ENV_NOISE_LINE_RE = re.compile(
+    r"(?:^\s*[A-Za-z0-9_.-]+==[0-9][^\s]*\s*$"
+    r"|^\s*Packages:\s*\+\d+"
+    r"|^\s*[a-z0-9_.-]+\s+\d+\.\d+\.\d+,\s+[a-z0-9_.-]+\s+\d+\.\d+\.\d+"
+    r"|^\s*(?:Labels|Annotations|Namespace|Node|Image|State|Last State|Environment|Operating System|Graphics card|Display #|GL debug messages|Backend library|ModLauncher|Arguments|Loaded plugins|platform |rootdir:|plugins:|cachedir:|shell:|venv:|Python |Runtime config:|collected \d+ items)"
+    r"|Manifest:\s*NOSIGNATURE"
+    r"|^\s*\[\s*\d+\.\d+\]\s+"
+    r"|^\s*\S+::\S+\s+PASSED\b"
+    r"|^\s*[A-Z0-9_]{3,}\s*:\s*\S"
+    r"|^\s*transforming\s*\(\d+\)"
+    r"|^\s*#\d+\s+\[)",
     re.IGNORECASE,
 )
 
 _HIGH_SIGNAL_ERROR_LINE_RE = re.compile(
-    r"(?:Caused by:|^[A-Za-z0-9_.$]+(?:Exception|Error)\b|Registry Object not present|FATAL|PANIC|Traceback \(most recent call last\))",
+    r"(?:Caused by:|(?:[A-Za-z0-9_.$]+(?:Exception|Error)\s*:)|Registry Object not present"
+    r"|FATAL|PANIC|Traceback \(most recent call last\)|Transform failed|ERROR\s*:|\[ERROR\]|OOMKilled|Exit Code:\s*[1-9]|FAILED\s+)",
     re.IGNORECASE,
 )
 
 MAX_RECALL_USER_CHARS = 3000
 MAX_INTENT_USER_CHARS = 1500
-MAX_ASST_CARRY_TOKENS = 5
+MAX_ASST_CARRY_DOMAINS = 3
 CANDIDATE_GLOBAL_MAX_AGE_SECONDS = 86400
+
+
+def _redact_secrets(text: str) -> str:
+    if not text:
+        return ""
+    def _sub(m: re.Match) -> str:
+        if m.group(1) is not None:
+            return f"{m.group(1)}<REDACTED>"
+        if m.group(2) is not None:
+            return f'{m.group(2)}"<REDACTED>"'
+        if m.group(3) is not None:
+            return f"{m.group(3)}<REDACTED>"
+        if m.group(4) is not None:
+            return f"{m.group(4)}<REDACTED>"
+        return f"{m.group(5)}<REDACTED>{m.group(7)}"
+    return _SECRET_REDACT_RE.sub(_sub, text)
 
 
 def _extract_intent_text(user_text: str, max_chars: int = MAX_INTENT_USER_CHARS) -> str:
@@ -100,8 +178,9 @@ def _extract_intent_text(user_text: str, max_chars: int = MAX_INTENT_USER_CHARS)
         return ""
     kept: List[str] = []
     total = 0
-    for idx, line in enumerate(user_text.splitlines()):
-        if _LOG_DUMP_LINE_RE.match(line):
+    lines = user_text.splitlines()
+    for idx, line in enumerate(lines):
+        if _LOG_DUMP_LINE_RE.match(line) or _ENV_NOISE_LINE_RE.search(line):
             continue
         clean = line
         if idx == 0 and "\t" in clean and len(user_text) > max_chars:
@@ -113,37 +192,84 @@ def _extract_intent_text(user_text: str, max_chars: int = MAX_INTENT_USER_CHARS)
         total += len(clean) + 1
         if total >= max_chars:
             break
+    # Also inspect last 2 non-log lines in case the user asked their question below a pasted dump
+    if len(user_text) > max_chars:
+        for line in lines[-4:]:
+            if _LOG_DUMP_LINE_RE.match(line) or _ENV_NOISE_LINE_RE.search(line):
+                continue
+            clean = line.strip()
+            if clean and clean not in kept:
+                kept.append(clean)
     return "\n".join(kept)[:max_chars]
 
 
 def _extract_salient_recall_text(user_text: str, max_chars: int = MAX_RECALL_USER_CHARS) -> str:
-    """Bound giant pasted logs/crash dumps to header + high-signal error lines so mod/env tables don't pollute recall."""
-    if not user_text or len(user_text) <= max_chars:
+    """Strip environment/package/mod noise tables from large pasted logs and preserve header + bottom-up errors."""
+    if not user_text:
+        return ""
+    lines = user_text.splitlines()
+    looks_like_dump = len(user_text) > 600 and (
+        len(lines) >= 10
+        and sum(1 for ln in lines if _LOG_DUMP_LINE_RE.match(ln) or _ENV_NOISE_LINE_RE.search(ln)) >= 4
+    )
+    if len(user_text) <= max_chars and not looks_like_dump:
         return user_text
-    head_budget = int(max_chars * 0.68)
-    tail_budget = max_chars - head_budget - 1
-    head = user_text[:head_budget]
-    rest = user_text[head_budget:]
 
-    error_lines: List[str] = []
+    # 1. Human header (non-noise lines near top, capped to ~900 chars)
+    head_lines: List[str] = []
+    head_len = 0
+    for idx, line in enumerate(lines[:30]):
+        if _ENV_NOISE_LINE_RE.search(line):
+            continue
+        if idx > 0 and _LOG_DUMP_LINE_RE.match(line) and not _HIGH_SIGNAL_ERROR_LINE_RE.search(line):
+            continue
+        s = line.strip()
+        if not s:
+            continue
+        if head_len + len(s) + 1 > 950:
+            break
+        head_lines.append(s)
+        head_len += len(s) + 1
+
+    # 2. High-signal error lines scanned BOTTOM-UP (final fatal root cause first)
+    err_lines: List[str] = []
     err_len = 0
-    seen_lines: set[str] = set()
-    for line in rest.splitlines():
+    seen = set(head_lines)
+    for line in reversed(lines):
+        if _ENV_NOISE_LINE_RE.search(line):
+            continue
         s = line.strip()
         if not s or not _HIGH_SIGNAL_ERROR_LINE_RE.search(s):
             continue
-        clipped = s[:220]
-        if clipped in seen_lines:
+        clipped = s[:260]
+        if clipped in seen:
             continue
-        seen_lines.add(clipped)
-        if err_len + len(clipped) + 1 > tail_budget:
+        seen.add(clipped)
+        if err_len + len(clipped) + 1 > 1200:
             break
-        error_lines.append(clipped)
+        err_lines.append(clipped)
         err_len += len(clipped) + 1
+    err_lines.reverse()
 
-    if error_lines:
-        return head + "\n" + "\n".join(error_lines)
-    return head
+    # 3. Non-noise tail lines (user follow-up question pasted below log, or final stack lines)
+    tail_lines: List[str] = []
+    tail_len = 0
+    for line in lines[-8:]:
+        if _ENV_NOISE_LINE_RE.search(line):
+            continue
+        s = line.strip()
+        if not s or s in seen:
+            continue
+        if tail_len + len(s) + 1 > 600:
+            break
+        tail_lines.append(s)
+        seen.add(s)
+        tail_len += len(s) + 1
+
+    combined = "\n".join(head_lines + err_lines + tail_lines)
+    if combined.strip():
+        return combined[:max_chars]
+    return user_text[:max_chars]
 
 
 def _extract_workspace_paths(payload: Dict[str, Any]) -> Tuple[str, ...]:
@@ -157,20 +283,29 @@ def _extract_workspace_paths(payload: Dict[str, Any]) -> Tuple[str, ...]:
     return tuple(paths)
 
 
-def _detect_project_slugs(workspace_paths: Sequence[str]) -> Tuple[str, ...]:
+def _detect_project_slugs(workspace_paths: Sequence[str], cwd: str = "") -> Tuple[str, ...]:
     slugs: List[str] = []
+    ident = resolve_project_identity(workspace_paths, cwd)
+    if ident is not None and ident[0]:
+        slugs.append(ident[0])
     for raw in workspace_paths:
         p = Path(raw)
-        name = p.name.strip().lower()
-        if name and name not in slugs:
-            slugs.append(name)
-        # Walk up at most 4 levels to catch enclosing git repo root name without spawning git
+        if _is_excluded_path(p):
+            continue
+        slug = sanitize_project_slug(p.name)
+        if slug and slug not in slugs:
+            slugs.append(slug)
         cur = p
         for _ in range(4):
-            if (cur / ".git").exists():
-                repo_name = cur.name.strip().lower()
-                if repo_name and repo_name not in slugs:
-                    slugs.append(repo_name)
+            if _is_excluded_path(cur):
+                break
+            try:
+                if (cur / ".git").exists():
+                    repo_slug = sanitize_project_slug(cur.name)
+                    if repo_slug and repo_slug not in slugs:
+                        slugs.append(repo_slug)
+                    break
+            except OSError:
                 break
             if cur.parent == cur:
                 break
@@ -184,11 +319,28 @@ def _is_exempt_file_path(file_path: str) -> bool:
     normalized = file_path.replace("\\", "/").lower()
     if "/.gemini/config/instinct/" in normalized or normalized.startswith(BASE_DIR_NORM + "/"):
         return True
-    name = Path(normalized).name
+    p = Path(normalized)
+    name = p.name
+    if name in ("license", "license.md", "license.txt", "__init__.py", "conftest.py"):
+        return True
     if name.startswith("test_") and name.endswith(".py"):
         return True
-    suffix = Path(normalized).suffix
-    if suffix in DOC_AND_META_EXTENSIONS:
+    if re.search(r"(?:\.test\.|\.spec\.|_test\.|test\.)[a-z0-9]+$", name):
+        return True
+    if p.suffix in DOC_AND_META_EXTENSIONS:
+        return True
+    return False
+
+
+def _is_rework_exempt_path(file_path: str) -> bool:
+    if not file_path or _is_exempt_file_path(file_path):
+        return True
+    p = Path(file_path.replace("\\", "/").lower())
+    # Check immediate enclosing folders (up to 3 levels) so OS Temp root doesn't mask real projects
+    near_parents = set(p.parts[-4:-1])
+    if near_parents & REWORK_EXEMPT_DIR_SEGMENTS:
+        return True
+    if p.name.startswith(("probe_", "repro", "tmp_", "scratch_")):
         return True
     return False
 
@@ -328,9 +480,16 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
     conv_id = str(payload.get("conversationId") or "")
     transcript_path = str(payload.get("transcriptPath") or "")
     ws_paths = _extract_workspace_paths(payload)
-    projects = _detect_project_slugs(ws_paths)
-    proj_slug, proj_root = _active_project_slug(payload, ws_paths)
+    cwd = str(payload.get("cwd") or "")
     mgr = ProjectMemoryManager(store)
+    proj_slug, proj_root = _active_project_slug(payload, ws_paths)
+    # If nested non-git subdir (e.g. D:\MINECRAFT\server\mods) didn't match an existing DB,
+    # resolve enclosing registered L2 project DB before creating a bogus subfolder DB.
+    if not proj_slug or mgr.open_project_db(proj_slug) is None:
+        existing_ident = mgr.resolve_existing_project_for_paths(ws_paths, cwd)
+        if existing_ident is not None:
+            proj_slug, proj_root = existing_ident
+    projects = tuple(dict.fromkeys(([proj_slug] if proj_slug else []) + list(_detect_project_slugs(ws_paths, cwd))))
     prompt_sig = hashlib.sha256(user_text.strip().encode("utf-8")).hexdigest()[:12] if user_text.strip() else ""
 
     # Auto-init isolated L2 Project DB on first contact inside any real workspace
@@ -340,9 +499,10 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
         pstore, proj_created = mgr.ensure_project_db(proj_slug, proj_root)
 
     # Objective machine stacktrace pasted from remote env (Colab/SSH/K8s) -> arm Stop-gate ONCE per prompt
-    err_snippet = detect_machine_error_signal(user_text[:8000])
+    tb_sample = user_text[:4000] + ("\n" + user_text[-4000:] if len(user_text) > 8000 else user_text[4000:])
+    err_snippet = detect_machine_error_signal(tb_sample)
     if err_snippet and conv_id and store.mark_session_flag(conv_id, f"__pending_tb__:{prompt_sig}"):
-        store.record_pending_lesson(conv_id, "pasted_traceback", err_snippet)
+        store.record_pending_lesson(conv_id, "pasted_traceback", _redact_secrets(err_snippet))
 
     # L1 Session Short-Term Memory: store ONLY structured high-specificity domain/tech tokens
     prior_ctx, last_step = store.get_session_context(conv_id) if conv_id else ("", -1)
@@ -362,24 +522,48 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
             store.update_session_context(conv_id, (), last_assistant_step=new_step)
         return {"injectSteps": [], "terminationBehavior": ""}
 
+    # Reset per-turn rework counters on every new user turn (prevents 7-day multi-turn edit creep)
+    if conv_id:
+        store.reset_turn_file_touches(conv_id)
+
     asst_tokens = mgr.extract_domain_tokens(new_asst_text) if new_step > last_step else []
-    # If the prior assistant reply enumerated many unrelated tech stacks (>=6 tokens, e.g. audit/report),
-    # treat it as an overview rather than pivoting the active session into all of those domains.
-    if len(asst_tokens) > MAX_ASST_CARRY_TOKENS:
+    # Ignore multi-domain audit/overview replies spanning >3 distinct domain families
+    if asst_tokens and mgr.count_distinct_domains_for_tokens(asst_tokens) > MAX_ASST_CARRY_DOMAINS:
         asst_tokens = []
     novel_asst_tokens = [t for t in asst_tokens if t not in prior_token_set]
 
     salient_user_text = _extract_salient_recall_text(user_text)
     intent_user_text = _extract_intent_text(user_text)
     user_tokens = mgr.extract_domain_tokens(salient_user_text) if salient_user_text else []
-    fresh_tokens = list(dict.fromkeys(user_tokens + novel_asst_tokens))
-    # Only inject clean extracted tech tokens from assistant text, keeping salient user text intact
-    fresh_text = "\n".join(part for part in (salient_user_text, " ".join(novel_asst_tokens)) if part)
+
+    # On explicit topic pivot ('换个话题'), wipe carried L1 session_context so old topics
+    # cannot ghost-resurrect 1-2 turns later on weak words like '启动脚本报403'.
+    is_topic_pivot = bool(intent_user_text and TOPIC_PIVOT_RE.search(intent_user_text))
+    if is_topic_pivot:
+        prior_ctx = ""
+        novel_asst_tokens = []
+        if conv_id:
+            store.clear_session_context(conv_id, keep_assistant_step=new_step)
+
+    # ONLY treat assistant tokens as fresh recall input when the user explicitly adopts
+    # the assistant's proposed plan/option (and is not declining or pivoting).
+    # Otherwise keep novel_asst_tokens strictly in carried session_context so unrelated
+    # turns ('改动提交推送', '好的', '不用了') NEVER fire rules from assistant prose!
+    adopt_asst = bool(
+        novel_asst_tokens
+        and intent_user_text
+        and ADOPT_PROPOSAL_RE.search(intent_user_text)
+        and not DECLINE_OR_PIVOT_RE.search(intent_user_text)
+    )
+    active_asst_fresh = novel_asst_tokens if adopt_asst else []
+    fresh_tokens = list(dict.fromkeys(user_tokens + active_asst_fresh))
+    carried_ctx = "\n".join(part for part in (prior_ctx, "\n".join(novel_asst_tokens)) if part)
+    fresh_text = "\n".join(part for part in (salient_user_text, " ".join(active_asst_fresh)) if part)
 
     recalled_global = (
         store.recall(
             user_text=fresh_text,
-            session_context=prior_ctx,
+            session_context=carried_ctx,
             workspace_paths=ws_paths,
             active_projects=projects,
             conversation_id=conv_id,
@@ -393,7 +577,7 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
     recalled_proj = (
         pstore.recall(
             user_text=fresh_text,
-            session_context=prior_ctx,
+            session_context=carried_ctx,
             workspace_paths=ws_paths,
             active_projects=(proj_slug,),
             conversation_id=conv_id,
@@ -414,8 +598,9 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
         reverse=True,
     )[:DEFAULT_TOP_K]
 
-    if conv_id and (fresh_tokens or new_step > last_step):
-        store.update_session_context(conv_id, fresh_tokens, last_assistant_step=new_step)
+    ctx_to_save = list(dict.fromkeys(user_tokens + novel_asst_tokens))
+    if conv_id and (ctx_to_save or new_step > last_step):
+        store.update_session_context(conv_id, ctx_to_save, last_assistant_step=new_step)
 
     priority_notes: List[str] = []
     advisory_notes: List[str] = []
@@ -455,8 +640,8 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
     if intent_user_text and CORRECTION_INTENT_RE.search(intent_user_text):
         if store.mark_session_flag(conv_id, f"__capture__:{prompt_sig}"):
             if conv_id and not err_snippet:
-                store.record_pending_lesson(conv_id, "user_correction", re.sub(r"\s+", " ", intent_user_text).strip()[:160])
-            scope_hint = f"--project {proj_slug}" if proj_slug else (f"--scope project:{projects[0]}" if projects else "--scope global")
+                store.record_pending_lesson(conv_id, "user_correction", _redact_secrets(re.sub(r"\s+", " ", intent_user_text).strip())[:160])
+            scope_hint = f"--project {proj_slug}" if proj_slug else "--scope global"
             priority_notes.append(
                 "[INSTINCT CAPTURE] Skip performative apologies; diagnose the mechanism and fix structurally. "
                 f"If reusable, save via `{_cli_invocation()} add {scope_hint} ...`."
@@ -502,25 +687,35 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
 
     lines: List[str] = []
     emitted_ids: List[str] = []
-    if recalled and recall_budget > 80:
+    if recalled and recall_budget > 100:
         header = "[INSTINCT RECALL — Prior evidence (verify current state before acting):]"
         lines.append(header)
         total_len = len(header)
         ordered = sorted(
             recalled,
             key=lambda it: (
-                1 if (it.instinct.id in proj_ids) else 0,
                 it.score,
-                1 if (it.instinct.hard_guard and it.instinct.confidence >= 0.85) else 0,
+                1 if (it.instinct.hard_guard and it.instinct.guard_regex.strip() and it.instinct.confidence >= 0.85) else 0,
             ),
             reverse=True,
         )
-        for item in ordered:
+        n_items = len(ordered)
+        for idx, item in enumerate(ordered):
             inst = item.instinct
-            guard_tag = " [HARD-GUARD]" if inst.hard_guard and inst.confidence >= 0.85 else ""
-            entry = f"- ({inst.id}, conf={inst.confidence:.2f}{guard_tag}) {inst.action}"
-            if total_len + len(entry) + 1 > recall_budget:
-                continue
+            guard_tag = " [HARD-GUARD]" if (inst.hard_guard and inst.guard_regex.strip() and inst.confidence >= 0.85) else ""
+            prefix = f"- ({inst.id}, conf={inst.confidence:.2f}{guard_tag}) "
+            remaining = recall_budget - total_len - 1
+            if remaining <= len(prefix) + 24:
+                break
+            # Compact long actions gracefully instead of silently dropping Rank #1 matches
+            slots_left = max(1, n_items - idx)
+            slot_cap = remaining if slots_left == 1 else max(220, remaining // slots_left)
+            slot_cap = min(remaining, slot_cap)
+            action_text = inst.action
+            if len(prefix) + len(action_text) > slot_cap:
+                avail = slot_cap - len(prefix) - 1
+                action_text = action_text[:avail].rstrip(" ,;:") + "…"
+            entry = prefix + action_text
             lines.append(entry)
             emitted_ids.append(inst.id)
             total_len += len(entry) + 1
@@ -572,7 +767,8 @@ def handle_pre_tool(store: InstinctStore, payload: Dict[str, Any]) -> Dict[str, 
 
     conv_id = str(payload.get("conversationId") or "")
     ws_paths = _extract_workspace_paths(payload)
-    active_scopes = {f"project:{s}" for s in _detect_project_slugs(ws_paths)}
+    cwd = str(payload.get("cwd") or "")
+    active_scopes = {f"project:{s}" for s in _detect_project_slugs(ws_paths, cwd)}
     path_context = (file_path + " " + " ".join(ws_paths)).lower()
     is_exempt_doc = tool_name in ("write_file", "edit_file") and _is_exempt_file_path(file_path)
 
@@ -657,45 +853,47 @@ def handle_post_tool(store: InstinctStore, payload: Dict[str, Any]) -> Dict[str,
         if Path(file_path).name.lower() == "readme.md" and conv_id:
             store.clear_pending_lesson_if_source(conv_id, "missing_readme")
             return {}
-        if not _is_exempt_file_path(file_path):
+        if not _is_rework_exempt_path(file_path):
             edits = store.record_file_touch(conv_id, file_path)
-            if edits >= 2 and conv_id:
+            if edits >= SAME_TURN_REWORK_THRESHOLD and conv_id:
                 store.record_pending_lesson(
                     conv_id,
                     "same_file_rework",
-                    f"Modified {Path(file_path).name} {edits}x in this conversation",
+                    f"Modified {Path(file_path).name} {edits}x in this turn",
                 )
-            elif tool_name == "write_file" and conv_id and _is_readme_gate_target(file_path):
-                parent_dir = Path(file_path).parent
-                if not _has_nearby_readme(parent_dir) and not store.check_unresolved_lesson(conv_id):
-                    store.record_pending_lesson(conv_id, "missing_readme", str(parent_dir))
-            elif conv_id and store.count_distinct_touched_files(conv_id) >= COMPLEX_TASK_FILE_THRESHOLD:
-                if not store.check_unresolved_lesson(conv_id):
-                    store.record_pending_lesson(
-                        conv_id,
-                        "complex_task",
-                        f"Modified {store.count_distinct_touched_files(conv_id)} distinct code files in this session",
-                    )
-            return {}
+        if tool_name == "write_file" and conv_id and _is_readme_gate_target(file_path):
+            parent_dir = Path(file_path).parent
+            if not _has_nearby_readme(parent_dir) and not store.check_unresolved_lesson(conv_id):
+                store.record_pending_lesson(conv_id, "missing_readme", str(parent_dir))
         return {}
 
     if not error:
         return {}
 
     ws_paths = _extract_workspace_paths(payload)
-    projects = _detect_project_slugs(ws_paths)
+    cwd = str(payload.get("cwd") or "")
+    projects = _detect_project_slugs(ws_paths, cwd)
     scope = f"project:{projects[0]}" if projects else "global"
 
-    snippet = file_path or body[:120].replace("\n", " ")
+    norm_err = _normalize_error_sig(error)
+    raw_snippet = file_path or body[:120].replace("\n", " ")
+    safe_snippet = _redact_secrets(raw_snippet)
+    safe_error = _redact_secrets(error[:220])
     store.record_observation(
         conversation_id=conv_id,
         scope=scope,
         tool_name=tool_name,
-        error_sig=_normalize_error_sig(error),
-        summary=f"{tool_name}({snippet}) -> {error[:220]}",
+        error_sig=norm_err,
+        summary=f"{tool_name}({safe_snippet}) -> {safe_error}",
     )
-    if tool_name == "run_command" and conv_id and "instinct_cli.py" not in body:
-        store.record_pending_lesson(conv_id, "run_command_error", f"{snippet} -> {error[:160]}")
+    if (
+        tool_name == "run_command"
+        and conv_id
+        and "instinct_cli.py" not in body
+        and not _is_noise_error_sig(norm_err)
+        and not is_readonly_command(body)
+    ):
+        store.record_pending_lesson(conv_id, "run_command_error", f"{safe_snippet} -> {_redact_secrets(error[:160])}")
     return {}
 
 
@@ -713,7 +911,8 @@ def handle_stop(store: InstinctStore, payload: Dict[str, Any]) -> Dict[str, Any]
 
     conv_id = str(payload.get("conversationId") or "")
     ws_paths = _extract_workspace_paths(payload)
-    active_scopes = {f"project:{s}" for s in _detect_project_slugs(ws_paths)}
+    cwd = str(payload.get("cwd") or "")
+    active_scopes = {f"project:{s}" for s in _detect_project_slugs(ws_paths, cwd)}
     proj_slug, _ = _active_project_slug(payload, ws_paths)
     mgr = ProjectMemoryManager(store)
 
@@ -782,11 +981,11 @@ def handle_stop(store: InstinctStore, payload: Dict[str, Any]) -> Dict[str, Any]
         "decision": "continue",
         "reason": (
             f"[INSTINCT STOP-GATE] This turn had an unresolved {pending['signal_source']} signal "
-            f"(\"{pending['snippet']}\"), yet no instinct was saved/updated or explicitly acknowledged. "
-            "Before finishing your reply, you MUST either:\n"
-            "1. Persist the reusable root-cause lesson via "
+            f"(\"{pending['snippet']}\"). Only save if this is a genuinely reusable pitfall across future sessions; "
+            "skipping one-off/routine edits via `ack` is normal and encouraged:\n"
+            "1. Reusable root-cause lesson -> "
             f"`{_cli_invocation()} add {scope_hint} ...` (or `reinforce`), OR\n"
-            "2. If it was genuinely one-off/non-reusable, log an auditable reason via "
+            "2. One-off / routine work -> log a short reason via "
             f'`{_cli_invocation()} ack --conv "{conv_id}" --reason "..."`.'
         ),
     }
