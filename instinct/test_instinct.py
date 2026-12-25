@@ -1115,6 +1115,291 @@ def test_per_project_isolated_db_session_start_and_brief() -> None:
         assert doc["ok"] is True and len(doc["projects"]) == 2, doc
 
 
+def test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain() -> None:
+    """Regression test for Minecraft crash-log false positives & tool-loop draining."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        db = root / "instincts.db"
+        store = InstinctStore(db)
+        mgr = ProjectMemoryManager(store)
+
+        # Seed realistic global rules across unrelated domains (including noisy generic triggers)
+        unrelated_rules = (
+            dict(
+                instinct_id="comfyui-migrate-nodes",
+                domain="comfyui",
+                triggers="ComfyUI,custom_nodes,迁移,重建,colab",
+                action="Diff ComfyUI custom nodes against upstream main.",
+                confidence=0.90,
+            ),
+            dict(
+                instinct_id="android-material-button",
+                domain="android",
+                triggers="MaterialComponents,Button,activity_main.xml,backgroundTintList",
+                action="Set backgroundTintList on MaterialButton.",
+                confidence=0.85,
+            ),
+            dict(
+                instinct_id="arco-descriptions-overflow",
+                domain="frontend",
+                triggers="arco,Descriptions,tableLayout,overflow,drawer",
+                action="Set tableLayout=fixed on Arco Descriptions.",
+                confidence=0.85,
+            ),
+            dict(
+                instinct_id="filter-dropdown-unfiltered",
+                domain="frontend",
+                triggers="Select,dropdown,filter,region,options,arco-select",
+                action="Derive dropdown options from unfiltered dataset.",
+                confidence=0.80,
+            ),
+            dict(
+                instinct_id="hf-manifest-verify",
+                domain="gpu-deploy",
+                triggers="huggingface,hf-mirror,manifest,404,colab",
+                action="Live-verify HuggingFace weight manifests.",
+                confidence=0.95,
+            ),
+            dict(
+                instinct_id="hf-jinja-transformers",
+                domain="gpu-deploy",
+                triggers="snapshot_download,allow_patterns,qwen,transformers,chat_template",
+                action="Include *.jinja in allow_patterns.",
+                confidence=0.92,
+            ),
+            dict(
+                instinct_id="unity-typetree-pair",
+                domain="unity-re",
+                triggers="UnityPy,unity,m_Component,read_typetree",
+                action="Handle Unity 5.x m_Component tuples.",
+                confidence=0.85,
+            ),
+            dict(
+                instinct_id="ps51-ssh-crlf",
+                domain="windows",
+                triggers="ssh,bash,powershell,here-string,crlf,linux,windows",
+                action="Strip CR before piping PowerShell here-strings to Linux ssh.",
+                confidence=0.90,
+            ),
+            dict(
+                instinct_id="edit-file-target-unique",
+                domain="tooling",
+                triggers="edit_file,import,duplicate,Target,prefix",
+                action="Include surrounding lines in edit_file Target.",
+                confidence=0.90,
+            ),
+        )
+        for spec in unrelated_rules:
+            store.upsert(scope="global", **spec)
+
+        # Seed noisy mechanical tool errors that must NEVER spam [INSTINCT CANDIDATE]
+        for i in range(5):
+            handle_post_tool(
+                store,
+                {
+                    "conversationId": f"old-{i}",
+                    "workspacePaths": [],
+                    "toolCall": {"name": "edit_file", "args": {"Path": "foo.py", "Replacement": "x"}},
+                    "error": "target content not found in the file; the Target must exactly match existing file text",
+                },
+            )
+            handle_post_tool(
+                store,
+                {
+                    "conversationId": f"old-{i}",
+                    "workspacePaths": [],
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": "ssh box"}},
+                    "error": "context canceled",
+                },
+            )
+
+        # Create active L2 Minecraft project DB with one relevant rule
+        mc_dir = root / "minecraft"
+        mc_dir.mkdir()
+        (mc_dir / ".git").mkdir()
+        mc_store, _ = mgr.ensure_project_db("minecraft", str(mc_dir))
+        mc_store.upsert(
+            instinct_id="forge-keep-registry-mods",
+            scope="project:minecraft",
+            domain="general",
+            triggers="forge,arclight,RegistryObject,satisfying_buttons",
+            action="Scan excluded client Forge mods for DeferredRegister bytecode.",
+            confidence=0.95,
+        )
+
+        # 1. Word-boundary check: 'community' must NOT match 'unity', 'important' must NOT match 'import'
+        out_wb = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_wb",
+                "lastUserInput": "This community note is important for our modpack.",
+                "workspacePaths": [str(mc_dir)],
+            },
+        )
+        assert out_wb["injectSteps"] == [], f"Word-boundary false positive: {out_wb}"
+
+        # 2. Generic Chinese/English trigger ('迁移', 'Linux') must NOT fire ComfyUI or PowerShell rules
+        out_mig = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_mc_real",
+                "lastUserInput": "把服务端迁移到192.168.0.127这台Linux上，应该配了免密",
+                "workspacePaths": [str(mc_dir)],
+            },
+        )
+        assert out_mig["injectSteps"] == [], f"Generic trigger leaked unrelated rules: {out_mig}"
+
+        # 3. Massive 25KB Minecraft crash log with Meta Virtual Monitor + mod jar names + system specs
+        crash_head = (
+            "进服崩溃了\tSatisfying Buttons (satisfying_buttons), Version: 1.1.2\n"
+            "\tMixin class: toni.satisfyingbuttons.mixin.AbstractButtonMixin\n"
+            "\tTarget: net.minecraft.client.gui.components.AbstractButton\n"
+            "Stacktrace:\n"
+            "\tat net.minecraftforge.registries.RegistryObject.get(RegistryObject.java:572)\n"
+        )
+        crash_body = (
+            "\tGraphics card #1 name: Meta Virtual Monitor\n"
+            "\tOperating System: Windows 11 (amd64) version 10.0\n"
+            "\tGL debug messages:\n"
+            "\tLWJGL version 3.3.1 build 7\n"
+            "\tRegion: (0,0; contains chunks 0,0 to 31,31)\n"
+            "\taccesstransformers-8.0.4.jar accesstransformer PLUGINSERVICE\n"
+            "\tEnchantmentDescriptions-Forge-1.20.1.jar |DONE |Manifest: NOSIGNATURE\n"
+            "\tOverflowingBars-v8.0.1.jar |DONE |Manifest: NOSIGNATURE\n"
+            "\tl2itemselector-0.1.7.jar |DONE |Manifest: NOSIGNATURE\n"
+            "\titem-filters-forge.jar |DONE |Manifest: NOSIGNATURE\n"
+            "\tDrawViewfinderOverlayMixin UIManager$HostCallbacks mStopped=false\n"
+            "\t-XX:+UnlockExperimentalVMOptions cpw.mods.modlauncher.Launcher\n"
+        )
+        big_crash = crash_head + ("\tfiller line padding for realistic crash dump\n" * 400) + crash_body
+
+        # First PreInvocation for this turn: ONLY the matching minecraft L2 rule fires!
+        out_crash_1 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_mc_real",
+                "lastUserInput": big_crash,
+                "workspacePaths": [str(mc_dir)],
+            },
+        )
+        assert len(out_crash_1["injectSteps"]) == 1, out_crash_1
+        msg_1 = out_crash_1["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "forge-keep-registry-mods" in msg_1, msg_1
+        for bad_id in (
+            "comfyui-migrate-nodes",
+            "android-material-button",
+            "arco-descriptions-overflow",
+            "filter-dropdown-unfiltered",
+            "hf-manifest-verify",
+            "hf-jinja-transformers",
+            "ps51-ssh-crlf",
+            "edit-file-target-unique",
+            "CONTINUOUS-OPS",
+            "INSTINCT BRIEF",
+            "INSTINCT CANDIDATE",
+        ):
+            assert bad_id not in msg_1, f"Unexpected false positive {bad_id!r} in:\n{msg_1}"
+
+        # Subsequent tool-loop PreInvocation calls with SAME lastUserInput -> MUST return [] (no drain!)
+        for loop_i in range(4):
+            out_loop = handle_pre_invocation(
+                store,
+                {
+                    "conversationId": "c_mc_real",
+                    "lastUserInput": big_crash,
+                    "workspacePaths": [str(mc_dir)],
+                },
+            )
+            assert out_loop["injectSteps"] == [], f"Tool-loop step {loop_i + 2} drained extra output: {out_loop}"
+
+        # 4. Carried session anchor + fresh weak trigger STILL recalls properly!
+        out_comfy_1 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_comfy_flow",
+                "lastUserInput": "我在搞 ComfyUI",
+                "workspacePaths": [],
+            },
+        )
+        assert len(out_comfy_1["injectSteps"]) == 1 and "comfyui-migrate-nodes" in out_comfy_1["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Add a second ComfyUI rule and verify carried 'comfyui' anchor + fresh weak '迁移' recalls it
+        store.upsert(
+            instinct_id="comfyui-second-rule",
+            scope="global",
+            domain="comfyui",
+            triggers="ComfyUI,迁移",
+            action="Verify ComfyUI checkpoint paths when migrating.",
+            confidence=0.90,
+        )
+        out_comfy_2 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_comfy_flow",
+                "lastUserInput": "现在要把它迁移到另一台机器",
+                "workspacePaths": [],
+            },
+        )
+        assert len(out_comfy_2["injectSteps"]) == 1 and "comfyui-second-rule" in out_comfy_2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # 5. Doctor flags malformed non-CSV sentence triggers as warnings (without failing DB integrity)
+        store.upsert(
+            instinct_id="bad-sentence-trigger",
+            scope="global",
+            domain="general",
+            triggers="styling scrollable flex containers with outlined active buttons",
+            action="Add padding.",
+            confidence=0.80,
+        )
+        doc = store.doctor()
+        assert doc["ok"] is True, doc
+        assert any("bad-sentence-trigger" in w for w in doc.get("warnings", [])), doc
+
+        # 6. Same-turn Stop-gate continuation + multi-domain overview assistant reply must NOT cause false recall
+        tr_file = root / "overview_transcript.jsonl"
+        tr_file.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "修复钩子误召回"}) + "\n",
+            encoding="utf-8",
+        )
+        handle_pre_invocation(
+            store,
+            {"conversationId": "c_ov_asst", "lastUserInput": "修复钩子误召回", "transcriptPath": str(tr_file), "workspacePaths": []},
+        )
+        # Assistant outputs a summary mentioning 6+ unrelated domains (like an audit report)
+        with tr_file.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "已修复误召回 ComfyUI、MaterialComponents、arco、huggingface、UnityPy、powershell 的问题。",
+                    }
+                )
+                + "\n"
+            )
+        # Stop-gate continuation with SAME lastUserInput -> MUST return []
+        out_cont = handle_pre_invocation(
+            store,
+            {"conversationId": "c_ov_asst", "lastUserInput": "修复钩子误召回", "transcriptPath": str(tr_file), "workspacePaths": []},
+        )
+        assert out_cont["injectSteps"] == [], f"Stop-gate continuation leaked assistant overview tokens: {out_cont}"
+
+        # Next real turn ("好的提交吧") after that multi-domain summary -> MUST also return []
+        out_next = handle_pre_invocation(
+            store,
+            {"conversationId": "c_ov_asst", "lastUserInput": "好的提交吧", "transcriptPath": str(tr_file), "workspacePaths": []},
+        )
+        assert out_next["injectSteps"] == [], f"Multi-domain assistant summary poisoned next turn: {out_next}"
+
+        # 7. Writing to an L2 project DB resolves Stop-gate even when workspacePaths is empty
+        handle_post_tool(store, {"conversationId": "c_nows_l2", "toolCall": {"name": "edit_file", "args": {"Path": "D:/x/a.py", "Replacement": "1"}}, "error": ""})
+        handle_post_tool(store, {"conversationId": "c_nows_l2", "toolCall": {"name": "edit_file", "args": {"Path": "D:/x/a.py", "Replacement": "2"}}, "error": ""})
+        other_proj, _ = mgr.ensure_project_db("agy-instinct")
+        other_proj.upsert(instinct_id="l2-fix", scope="project:agy-instinct", domain="recall", triggers="PreInvocation", action="Keep gate tight.", confidence=0.9)
+        st_l2 = handle_stop(store, {"conversationId": "c_nows_l2", "workspacePaths": [], "terminationReason": "NO_TOOL_CALL", "_test_disk_free_gb": 100})
+        assert st_l2["decision"] == "allow", f"L2 project DB write should clear Stop-gate without workspacePaths: {st_l2}"
+
+
 def main() -> int:
     tests = (
         test_bilingual_recall_and_session_dedup,
@@ -1132,6 +1417,7 @@ def main() -> int:
         test_cross_turn_session_recall_and_no_trickle,
         test_stop_output_hard_guard_on_chat_code_blocks,
         test_per_project_isolated_db_session_start_and_brief,
+        test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain,
         test_hook_entrypoint_fail_open_and_latency,
     )
     for fn in tests:

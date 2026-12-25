@@ -56,7 +56,10 @@ CORRECTION_INTENT_RE = re.compile(
 # Cross-domain structural pre-flight gates (domain-agnostic, zero-LLM).
 CONTINUOUS_OPS_RE = re.compile(
     r"监控|保活|巡检|定时.{0,6}(?:跑|查|执行|监控)|防.{0,4}(?:杀|掉|断|死|崩)|不被杀|避免.{0,4}被杀|一直跑|挂机|无人值守"
-    r"|\b(?:watchdog|keepalive|unattended|auto[- ]?heal)\b|\bmonitor(?:ing)?\b|\bprevent\b.{0,24}\b(?:kill|drop|timeout|die)\b",
+    r"|\b(?:watchdog|keepalive|unattended|auto[- ]?heal)\b"
+    r"|\bmonitor(?:ing)?\s+(?:the\s+|this\s+|my\s+|our\s+|a\s+)?(?:service|server|process|job|task|daemon|container|gpu|pod|cluster|runtime|endpoint|health|uptime|logs?|status|app)\b"
+    r"|\b(?:service|server|process|health|uptime|continuous|background|system)\s+monitor(?:ing)?\b"
+    r"|\bprevent\b.{0,24}\b(?:kill|drop|timeout|die)\b",
     re.IGNORECASE,
 )
 
@@ -72,6 +75,75 @@ MACHINE_TRACEBACK_RE = re.compile(
     r"|\[ERROR\]|Exception during processing|exit code [1-9]|No module named\b|OOM|out of memory)",
     re.IGNORECASE,
 )
+
+_LOG_DUMP_LINE_RE = re.compile(
+    r"^(?:\t|\s+at\s+\S|\s+\.\.\.\s+\d+\s+more\b|\s+File\s+\"[^\"]+\",\s+line\s+\d+"
+    r"|\s*\[?\d{2,4}[-/:]\d{2}[-/:]\d{2}(?:[T\s]\d{2}:\d{2})?"
+    r"|\s*Stacktrace:|[^\n]*\|[^\n]*\|[^\n]*\|)",
+    re.IGNORECASE,
+)
+
+_HIGH_SIGNAL_ERROR_LINE_RE = re.compile(
+    r"(?:Caused by:|^[A-Za-z0-9_.$]+(?:Exception|Error)\b|Registry Object not present|FATAL|PANIC|Traceback \(most recent call last\))",
+    re.IGNORECASE,
+)
+
+MAX_RECALL_USER_CHARS = 3000
+MAX_INTENT_USER_CHARS = 1500
+MAX_ASST_CARRY_TOKENS = 5
+CANDIDATE_GLOBAL_MAX_AGE_SECONDS = 86400
+
+
+def _extract_intent_text(user_text: str, max_chars: int = MAX_INTENT_USER_CHARS) -> str:
+    """Return human-written prose portion of user_text for intent regexes (strip pasted log/stack dumps)."""
+    if not user_text:
+        return ""
+    kept: List[str] = []
+    total = 0
+    for idx, line in enumerate(user_text.splitlines()):
+        if _LOG_DUMP_LINE_RE.match(line):
+            continue
+        clean = line
+        if idx == 0 and "\t" in clean and len(user_text) > max_chars:
+            clean = clean.split("\t", 1)[0]
+        clean = clean.strip()
+        if not clean:
+            continue
+        kept.append(clean)
+        total += len(clean) + 1
+        if total >= max_chars:
+            break
+    return "\n".join(kept)[:max_chars]
+
+
+def _extract_salient_recall_text(user_text: str, max_chars: int = MAX_RECALL_USER_CHARS) -> str:
+    """Bound giant pasted logs/crash dumps to header + high-signal error lines so mod/env tables don't pollute recall."""
+    if not user_text or len(user_text) <= max_chars:
+        return user_text
+    head_budget = int(max_chars * 0.68)
+    tail_budget = max_chars - head_budget - 1
+    head = user_text[:head_budget]
+    rest = user_text[head_budget:]
+
+    error_lines: List[str] = []
+    err_len = 0
+    seen_lines: set[str] = set()
+    for line in rest.splitlines():
+        s = line.strip()
+        if not s or not _HIGH_SIGNAL_ERROR_LINE_RE.search(s):
+            continue
+        clipped = s[:220]
+        if clipped in seen_lines:
+            continue
+        seen_lines.add(clipped)
+        if err_len + len(clipped) + 1 > tail_budget:
+            break
+        error_lines.append(clipped)
+        err_len += len(clipped) + 1
+
+    if error_lines:
+        return head + "\n" + "\n".join(error_lines)
+    return head
 
 
 def _extract_workspace_paths(payload: Dict[str, Any]) -> Tuple[str, ...]:
@@ -268,30 +340,55 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
         pstore, proj_created = mgr.ensure_project_db(proj_slug, proj_root)
 
     # Objective machine stacktrace pasted from remote env (Colab/SSH/K8s) -> arm Stop-gate ONCE per prompt
-    err_snippet = detect_machine_error_signal(user_text)
+    err_snippet = detect_machine_error_signal(user_text[:8000])
     if err_snippet and conv_id and store.mark_session_flag(conv_id, f"__pending_tb__:{prompt_sig}"):
         store.record_pending_lesson(conv_id, "pasted_traceback", err_snippet)
 
-    # L1 Session Short-Term Memory: store ONLY structured domain/tech tokens (never raw assistant prose)
+    # L1 Session Short-Term Memory: store ONLY structured high-specificity domain/tech tokens
     prior_ctx, last_step = store.get_session_context(conv_id) if conv_id else ("", -1)
+    prior_token_set = {ln.strip().lower() for ln in prior_ctx.splitlines() if ln.strip()}
     new_asst_text, new_step = (
         read_latest_assistant_after_step(transcript_path, last_step) if transcript_path else ("", last_step)
     )
-    user_tokens = mgr.extract_domain_tokens(user_text)
-    asst_tokens = mgr.extract_domain_tokens(new_asst_text)
-    fresh_tokens = list(dict.fromkeys(user_tokens + asst_tokens))
-    # Only inject clean extracted tech tokens from assistant text, keeping user_text intact
-    fresh_text = "\n".join(part for part in (user_text, " ".join(asst_tokens)) if part)
 
-    recalled_global = store.recall(
-        user_text=fresh_text,
-        session_context=prior_ctx,
-        workspace_paths=ws_paths,
-        active_projects=projects,
-        conversation_id=conv_id,
-        top_k=DEFAULT_TOP_K,
-        min_confidence=0.45,
-        mark_injected=False,
+    # Per-turn gate: Antigravity fires PreInvocation before EVERY LLM call inside a tool loop
+    # or Stop-gate continuation with the exact same lastUserInput. Run recall AT MOST ONCE per
+    # distinct prompt (never re-trigger mid-turn or during Stop-gate continuation).
+    is_new_prompt = (not conv_id) or (
+        bool(prompt_sig) and store.mark_session_flag(conv_id, f"__prompt_seen__:{prompt_sig}")
+    )
+    if not is_new_prompt:
+        if conv_id and new_step > last_step:
+            store.update_session_context(conv_id, (), last_assistant_step=new_step)
+        return {"injectSteps": [], "terminationBehavior": ""}
+
+    asst_tokens = mgr.extract_domain_tokens(new_asst_text) if new_step > last_step else []
+    # If the prior assistant reply enumerated many unrelated tech stacks (>=6 tokens, e.g. audit/report),
+    # treat it as an overview rather than pivoting the active session into all of those domains.
+    if len(asst_tokens) > MAX_ASST_CARRY_TOKENS:
+        asst_tokens = []
+    novel_asst_tokens = [t for t in asst_tokens if t not in prior_token_set]
+
+    salient_user_text = _extract_salient_recall_text(user_text)
+    intent_user_text = _extract_intent_text(user_text)
+    user_tokens = mgr.extract_domain_tokens(salient_user_text) if salient_user_text else []
+    fresh_tokens = list(dict.fromkeys(user_tokens + novel_asst_tokens))
+    # Only inject clean extracted tech tokens from assistant text, keeping salient user text intact
+    fresh_text = "\n".join(part for part in (salient_user_text, " ".join(novel_asst_tokens)) if part)
+
+    recalled_global = (
+        store.recall(
+            user_text=fresh_text,
+            session_context=prior_ctx,
+            workspace_paths=ws_paths,
+            active_projects=projects,
+            conversation_id=conv_id,
+            top_k=DEFAULT_TOP_K,
+            min_confidence=0.45,
+            mark_injected=False,
+        )
+        if fresh_text.strip()
+        else []
     )
     recalled_proj = (
         pstore.recall(
@@ -304,7 +401,7 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
             min_confidence=0.45,
             mark_injected=False,
         )
-        if pstore is not None
+        if pstore is not None and fresh_text.strip()
         else []
     )
     proj_ids = {it.instinct.id for it in recalled_proj}
@@ -320,13 +417,14 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
     if conv_id and (fresh_tokens or new_step > last_step):
         store.update_session_context(conv_id, fresh_tokens, last_assistant_step=new_step)
 
-    extra_notes: List[str] = []
+    priority_notes: List[str] = []
+    advisory_notes: List[str] = []
     # L2 Project DB pre-flight brief pointer (once per conversation when project has accumulated rules;
     # empty newly-initialized DBs are created silently on disk and announced via SessionStart).
-    if pstore is not None:
+    if pstore is not None and is_new_prompt:
         pst = pstore.stats()
         if pst["active"] >= 4 and store.mark_session_flag(conv_id, f"__proj_brief__:{proj_slug}"):
-            extra_notes.append(
+            priority_notes.append(
                 f"[INSTINCT BRIEF] L2 Project DB [{proj_slug}] has {pst['active']} rules ({pst['hard_guards']} guards) "
                 f"— run: {_cli_invocation()} brief --project {proj_slug}"
             )
@@ -338,57 +436,69 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
             top_toks = ",".join(fresh_tokens[:4])
             dom_sig = hashlib.sha256(top_toks.encode("utf-8")).hexdigest()[:10]
             if store.mark_session_flag(conv_id, f"__dom_brief__:{dom_sig}"):
-                extra_notes.append(
+                priority_notes.append(
                     f"[INSTINCT BRIEF] {total_dom} global rules ({hg_dom} guards) match [{top_toks}] — "
                     f'run: {_cli_invocation()} brief --topics "{top_toks}"'
                 )
-    if user_text and CONTINUOUS_OPS_RE.search(user_text):
+    if intent_user_text and CONTINUOUS_OPS_RE.search(intent_user_text):
         if store.mark_session_flag(conv_id, f"__pf_ops__:{prompt_sig}"):
-            extra_notes.append(
+            priority_notes.append(
                 "[PREFLIGHT: CONTINUOUS-OPS] Unattended/continuous goal: NEVER answer with a one-off manual CLI command. "
                 "Deliver an automated loop/schedule/daemon + explicit failure action (alert/auto-heal), and label verified vs unverified long-horizon risks."
             )
-    if user_text and NATIVE_FIRST_RE.search(user_text):
+    if intent_user_text and NATIVE_FIRST_RE.search(intent_user_text):
         if store.mark_session_flag(conv_id, f"__pf_native__:{prompt_sig}"):
-            extra_notes.append(
+            priority_notes.append(
                 "[PREFLIGHT: NATIVE-FIRST] Inspect existing tool source/config and run read-only probes on native endpoints/ports BEFORE building a workaround or second daemon. "
                 "Never assert unverified ports, flags, or server behavior as fact."
             )
-    if user_text and CORRECTION_INTENT_RE.search(user_text):
+    if intent_user_text and CORRECTION_INTENT_RE.search(intent_user_text):
         if store.mark_session_flag(conv_id, f"__capture__:{prompt_sig}"):
             if conv_id and not err_snippet:
-                store.record_pending_lesson(conv_id, "user_correction", re.sub(r"\s+", " ", user_text).strip()[:160])
+                store.record_pending_lesson(conv_id, "user_correction", re.sub(r"\s+", " ", intent_user_text).strip()[:160])
             scope_hint = f"--project {proj_slug}" if proj_slug else (f"--scope project:{projects[0]}" if projects else "--scope global")
-            extra_notes.append(
+            priority_notes.append(
                 "[INSTINCT CAPTURE] Skip performative apologies; diagnose the mechanism and fix structurally. "
                 f"If reusable, save via `{_cli_invocation()} add {scope_hint} ...`."
             )
 
-    if user_text:
+    if salient_user_text:
         h_rules = load_hookify_rules(ws_paths)
-        for hr in match_hookify_rules(h_rules, "prompt", user_text):
+        for hr in match_hookify_rules(h_rules, "prompt", salient_user_text):
             if store.mark_session_flag(conv_id, f"__hookify_p__:{hr.name}:{prompt_sig}"):
-                extra_notes.append(f"[HOOKIFY: {hr.name}] {hr.message[:200]}")
+                priority_notes.append(f"[HOOKIFY: {hr.name}] {hr.message[:200]}")
 
-    allowed_scopes = {"global"} | {f"project:{p}" for p in projects}
-    for cand in store.recurring_error_candidates(min_count=RECURRING_OBS_THRESHOLD):
-        if str(cand.get("scope") or "").lower() not in allowed_scopes:
-            continue
-        sig_raw = f"{cand['scope']}|{cand['tool_name']}|{cand['error_sig']}"
-        sig_hash = hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:12]
-        if store.mark_session_flag(conv_id, f"__obs__:{sig_hash}"):
-            extra_notes.append(
-                f"[INSTINCT CANDIDATE] Recurring tool error x{cand['cnt']} "
-                f"({cand['tool_name']}: {str(cand['error_sig'])[:80]}) — if root-caused as a reusable pitfall, "
-                "promote via instinct_cli.py add."
-            )
-            break
+    # Surface recurring tool error candidates ONLY on new prompts, strictly scoped to active project
+    # (or recent 24h global errors when not in any project), excluding mechanical/cancel noise.
+    if is_new_prompt:
+        if projects:
+            allowed_cand_scopes = {f"project:{p}" for p in projects}
+            cand_max_age: Optional[float] = None
+        else:
+            allowed_cand_scopes = {"global"}
+            cand_max_age = CANDIDATE_GLOBAL_MAX_AGE_SECONDS
+        for cand in store.recurring_error_candidates(
+            min_count=RECURRING_OBS_THRESHOLD,
+            exclude_noise=True,
+            max_age_seconds=cand_max_age,
+        ):
+            if str(cand.get("scope") or "").lower() not in allowed_cand_scopes:
+                continue
+            sig_raw = f"{cand['scope']}|{cand['tool_name']}|{cand['error_sig']}"
+            sig_hash = hashlib.sha256(sig_raw.encode("utf-8")).hexdigest()[:12]
+            if store.mark_session_flag(conv_id, f"__obs__:{sig_hash}"):
+                advisory_notes.append(
+                    f"[INSTINCT CANDIDATE] Recurring tool error x{cand['cnt']} "
+                    f"({cand['tool_name']}: {str(cand['error_sig'])[:80]}) — if root-caused as a reusable pitfall, "
+                    "promote via instinct_cli.py add."
+                )
+                break
 
-    if not recalled and not extra_notes:
+    if not recalled and not priority_notes and not advisory_notes:
         return {"injectSteps": [], "terminationBehavior": ""}
 
-    extra_block = "\n".join(extra_notes)
-    recall_budget = MAX_INJECTED_CHARS - (len(extra_block) + (1 if extra_block else 0))
+    priority_block = "\n".join(priority_notes)
+    recall_budget = MAX_INJECTED_CHARS - (len(priority_block) + (1 if priority_block else 0))
 
     lines: List[str] = []
     emitted_ids: List[str] = []
@@ -398,7 +508,11 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
         total_len = len(header)
         ordered = sorted(
             recalled,
-            key=lambda it: (1 if (it.instinct.hard_guard and it.instinct.confidence >= 0.85) else 0, it.score),
+            key=lambda it: (
+                1 if (it.instinct.id in proj_ids) else 0,
+                it.score,
+                1 if (it.instinct.hard_guard and it.instinct.confidence >= 0.85) else 0,
+            ),
             reverse=True,
         )
         for item in ordered:
@@ -420,8 +534,15 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
             if emitted_glob:
                 store.mark_injected(conv_id, emitted_glob)
 
-    if extra_notes:
-        lines.extend(extra_notes)
+    if priority_notes:
+        lines.extend(priority_notes)
+
+    cur_len = sum(len(ln) for ln in lines) + max(0, len(lines) - 1)
+    for note in advisory_notes:
+        added = len(note) + (1 if lines else 0)
+        if cur_len + added <= MAX_INJECTED_CHARS:
+            lines.append(note)
+            cur_len += added
 
     if not lines:
         return {"injectSteps": [], "terminationBehavior": ""}
@@ -626,14 +747,9 @@ def handle_stop(store: InstinctStore, payload: Dict[str, Any]) -> Dict[str, Any]
             }
 
     pending = store.check_unresolved_lesson(conv_id)
-    if pending and proj_slug:
-        pstore = mgr.open_project_db(proj_slug)
-        if pstore is not None:
-            with pstore._connect() as pconn:
-                latest_p = pconn.execute("SELECT MAX(updated_at) FROM instincts").fetchone()[0]
-            if latest_p is not None and float(latest_p) >= float(pending["ts"]):
-                store.clear_pending_lesson(conv_id)
-                pending = None
+    if pending and mgr.has_recent_project_write(float(pending["ts"]), project_slug=proj_slug):
+        store.clear_pending_lesson(conv_id)
+        pending = None
     if not pending:
         return {"decision": "allow"}
 

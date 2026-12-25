@@ -16,7 +16,14 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from store import Instinct, InstinctStore, ScoredInstinct, _split_csv, _trigger_matches
+from store import (
+    Instinct,
+    InstinctStore,
+    ScoredInstinct,
+    _is_generic_trigger,
+    _split_csv,
+    _trigger_matches,
+)
 
 PROJECTS_SUBDIR = "projects"
 CLI_PATH = (Path(__file__).resolve().parent / "instinct_cli.py").as_posix()
@@ -363,16 +370,23 @@ class ProjectMemoryManager:
         return self.global_store.domain_catalog(scope_filter="global")
 
     def extract_domain_tokens(self, text: str) -> List[str]:
-        """Extract ONLY known global domain / high-specificity tech tokens from text (no generic prose)."""
+        """Extract ONLY high-specificity global domain / anchor tech tokens from text."""
         if not text:
             return []
         lower = text.lower()
         vocab: Set[str] = set()
         for row in self.global_domain_catalog():
-            for part in re.split(r"[-_/]+", row["domain"].lower()):
-                if len(part) >= 3 and part not in GENERIC_STOP_TOKENS:
+            dom = row["domain"].lower().strip()
+            if len(dom) >= 3 and dom not in GENERIC_STOP_TOKENS and not _is_generic_trigger(dom):
+                vocab.add(dom)
+            for part in re.split(r"[-_/]+", dom):
+                if (
+                    len(part) >= 4
+                    and part not in GENERIC_STOP_TOKENS
+                    and not _is_generic_trigger(part)
+                ):
                     vocab.add(part)
-        # Also include specific high-signal ASCII triggers (>=4 chars) from active global rules
+        # Include ONLY specific anchor ASCII triggers (>=4 chars) from active global rules
         with self.global_store._connect() as conn:
             for r in conn.execute(
                 "SELECT triggers FROM instincts WHERE archived = 0 AND scope = 'global'"
@@ -382,6 +396,7 @@ class ProjectMemoryManager:
                     if (
                         len(tl) >= 4
                         and tl not in GENERIC_STOP_TOKENS
+                        and not _is_generic_trigger(tl)
                         and _ASCII_TOKEN_RE.fullmatch(tl)
                     ):
                         vocab.add(tl)
@@ -544,6 +559,39 @@ class ProjectMemoryManager:
         pstore.set_archived(instinct_id, True)
         return promoted
 
+    def has_recent_project_write(self, since_ts: float, project_slug: str = "") -> bool:
+        """Return True if the active project DB (or any recently-modified L2 project DB) had an instinct upsert >= since_ts."""
+        candidates: List[Path] = []
+        if project_slug:
+            clean = sanitize_project_slug(project_slug)
+            if clean:
+                p = self.projects_dir / f"{clean}.db"
+                if p.is_file():
+                    candidates.append(p)
+        elif self.projects_dir.is_dir():
+            for db_file in self.projects_dir.glob("*.db"):
+                try:
+                    # Check main db or WAL file mtime to avoid opening untouched project DBs
+                    wal_file = db_file.with_name(db_file.name + "-wal")
+                    latest_mtime = db_file.stat().st_mtime
+                    if wal_file.is_file():
+                        latest_mtime = max(latest_mtime, wal_file.stat().st_mtime)
+                    if latest_mtime >= since_ts - 2.0:
+                        candidates.append(db_file)
+                except OSError:
+                    continue
+
+        for db_file in candidates:
+            try:
+                pstore = InstinctStore(db_file)
+                with pstore._connect() as pconn:
+                    latest_p = pconn.execute("SELECT MAX(updated_at) FROM instincts").fetchone()[0]
+                if latest_p is not None and float(latest_p) >= float(since_ts):
+                    return True
+            except Exception:
+                continue
+        return False
+
     def doctor_all(self) -> Dict[str, Any]:
         """Audit global DB + every isolated per-project DB."""
         report = self.global_store.doctor()
@@ -551,10 +599,20 @@ class ProjectMemoryManager:
         for info in self.list_project_dbs():
             pstore = InstinctStore(Path(info["db_path"]))
             pdoc = pstore.doctor()
-            project_reports.append({"slug": info["slug"], "ok": pdoc["ok"], "stats": pdoc["stats"], "issues": pdoc["issues"]})
+            project_reports.append(
+                {
+                    "slug": info["slug"],
+                    "ok": pdoc["ok"],
+                    "stats": pdoc["stats"],
+                    "issues": pdoc["issues"],
+                    "warnings": pdoc.get("warnings", []),
+                }
+            )
             if not pdoc["ok"]:
                 report["ok"] = False
                 for iss in pdoc["issues"]:
                     report["issues"].append(f"[project:{info['slug']}] {iss}")
+            for warn in pdoc.get("warnings") or []:
+                report.setdefault("warnings", []).append(f"[project:{info['slug']}] {warn}")
         report["projects"] = project_reports
         return report

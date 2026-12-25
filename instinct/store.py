@@ -35,6 +35,83 @@ DECAY_HALF_LIFE_DAYS = 90.0
 MIN_CONFIDENCE = 0.1
 MAX_CONFIDENCE = 1.0
 
+# Triggers that are too broad to activate a global domain rule on their own.
+# They still contribute supporting score when paired with a domain/tool anchor
+# or inside a matching L2 project workspace.
+GENERIC_WEAK_TRIGGERS = frozenset(
+    {
+        # Generic English dev/UI/OS/log words
+        "setup", "install", "installer", "build", "debug", "error", "check",
+        "test", "tests", "script", "edit", "read", "write", "file", "files",
+        "code", "path", "paths", "config", "local", "server", "client",
+        "model", "models", "prompt", "memory", "plan", "task", "general",
+        "workflow", "engineering", "deploy", "update", "restart", "upgrade",
+        "start", "stop", "stopped", "status", "init", "main", "default",
+        "global", "project", "ops", "api", "backend", "frontend",
+        "architecture", "game", "gpu", "button", "select", "dropdown",
+        "filter", "region", "options", "descriptions", "description",
+        "overflow", "overlay", "manifest", "launcher", "callback", "target",
+        "import", "plugins", "plugin", "prefix", "duplicate", "override",
+        "rename", "fixed", "static", "hardcoded", "edge", "overview",
+        "fallback", "disappear", "vanish", "unreachable", "drawer", "closest",
+        "cache", "timeout", "hang", "deadlock", "fork", "idle", "silent",
+        "audio", "font", "alpha", "binary", "compact", "tail", "download",
+        "downloader", "windows", "linux", "python", "bash", "ssh", "bat",
+        "e2e", "cors", "forbidden", "tunnel", "dashboard", "contrast",
+        "review", "refactor", "commit", "pr", "contract", "permissionerror",
+        "context canceled", "slow page", "clear field", "missing properties",
+        "straight line", "line-by-line", "short flag", "long flag",
+        "git clone", "svg", "flex", "contour", "bloat", "hooks", "hook",
+        "rule", "rules", "skill", "skills", "session", "json", "yaml", "toml",
+        "text", "line", "output", "input", "csv", "log", "logs", "port",
+        "host", "network", "request", "response", "data", "table", "list",
+        "form", "modal", "page", "view", "component", "style", "layout",
+        "color", "theme", "size", "width", "height", "margin", "padding",
+        "border", "icon", "image", "video", "sound", "click", "hover",
+        "focus", "scroll", "drag", "resize", "search", "sort", "state",
+        "props", "event", "handler", "async", "sync", "thread", "process",
+        "worker", "queue", "lock", "mutex", "crash", "exception", "warning",
+        "info", "trace", "stack", "dump", "patch", "diff", "merge", "branch",
+        "push", "pull", "clone", "tag", "release", "version", "package",
+        "module", "library", "dependency", "env", "var", "arg", "args",
+        "flag", "flags", "option", "setting", "settings", "param", "params",
+        "value", "key", "index", "id", "name", "type", "class", "object",
+        "method", "function", "return", "null", "none", "empty", "nil",
+        "zero", "true", "false",
+        # Generic Chinese verbs/nouns/symptom words
+        "迁移", "重建", "报错", "脚本", "启动", "启动脚本", "卡住", "无输出",
+        "安装", "安装脚本", "安装目录", "构建", "优化", "重装", "修改", "排查",
+        "审查", "实现", "多文件", "读代码", "修bug", "重构", "提交", "测试脚本",
+        "临时文件", "重启", "部署", "运维", "发版", "生产", "挂载", "软链",
+        "磁盘满", "爆盘", "乱码", "换行", "漏翻", "未翻译", "没有声音",
+        "看不到日志", "加载慢", "硬编码", "静态", "新接入", "大区", "超出框",
+        "溢出", "越界", "对比度", "隧道", "公网", "反向代理", "下载脚本",
+        "模型下载", "断点续传", "权重", "远程拉取", "模型链接", "待定", "云上",
+        "先不用", "等确定", "歧义", "去重", "断连", "同步中", "未送达",
+        "编译卡住", "虚拟环境", "内存溢出", "记事本", "定期", "教训", "踩坑",
+        "犯错", "沉淀", "记忆", "膨胀", "截断", "锁", "崩溃", "问题", "错误",
+        "异常", "修复", "失败", "超时", "日志", "配置", "环境", "路径", "目录",
+        "文件", "服务", "接口", "更新", "删除", "新增", "查询", "检查", "测试",
+        "验证", "运行", "执行", "下载", "上传", "同步", "备份", "恢复", "清理",
+        "打包", "发布", "权限", "密码", "登录", "连接", "断开", "插件", "模块",
+        "依赖", "版本", "升级", "降级", "兼容", "冲突", "性能", "慢", "卡",
+        "崩", "挂",
+    }
+)
+
+_BARE_NUMERIC_TRIGGER_RE = re.compile(r"^\d+(?:\.\d+)?[a-z%]?$")
+
+NOISE_ERROR_SIG_RE = re.compile(
+    r"(?:^context canceled$|^context deadline exceeded$"
+    r"|target content not found in the file"
+    r"|no edits were applied"
+    r"|^file does not exist$"
+    r"|invalid line range:"
+    r"|the system cannot find the file specified"
+    r"|no such file or directory$)",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class Instinct:
@@ -79,7 +156,24 @@ def _is_ascii_word(token: str) -> bool:
     return all(ord(ch) < 128 for ch in token) and bool(re.fullmatch(r"[A-Za-z0-9_.-]+", token))
 
 
-def _trigger_matches(text_lower: str, trigger: str) -> bool:
+def _is_generic_trigger(trigger: str) -> bool:
+    trig = trigger.strip().lower()
+    if not trig:
+        return True
+    if trig.startswith("re:"):
+        return False
+    if trig in GENERIC_WEAK_TRIGGERS:
+        return True
+    if _BARE_NUMERIC_TRIGGER_RE.fullmatch(trig):
+        return True
+    return False
+
+
+def _is_noise_error_sig(error_sig: str) -> bool:
+    return bool(error_sig and NOISE_ERROR_SIG_RE.search(error_sig.strip()))
+
+
+def _trigger_matches(text_lower: str, trigger: str, *, is_path: bool = False) -> bool:
     trig = trigger.strip().lower()
     if not trig:
         return False
@@ -88,8 +182,11 @@ def _trigger_matches(text_lower: str, trigger: str) -> bool:
             return re.search(trig[3:], text_lower, re.IGNORECASE) is not None
         except re.error:
             return False
-    if _is_ascii_word(trig) and len(trig) <= 4:
-        pattern = rf"(?<![a-z0-9_]){re.escape(trig)}(?![a-z0-9_])"
+    boundary_cls = "[a-z0-9]" if is_path else "[a-z0-9_]"
+    left = f"(?<!{boundary_cls})" if trig[0].isascii() and trig[0].isalnum() else ""
+    right = f"(?!{boundary_cls})" if trig[-1].isascii() and trig[-1].isalnum() else ""
+    if left or right:
+        pattern = f"{left}{re.escape(trig)}{right}"
         return re.search(pattern, text_lower) is not None
     return trig in text_lower
 
@@ -431,30 +528,61 @@ class InstinctStore:
                     if project_slug not in text_lower and project_slug not in paths_lower:
                         continue
 
-                fresh_matched: List[str] = []
-                carried_matched: List[str] = []
-                for trig in _split_csv(inst.triggers):
+                all_trigs = _split_csv(inst.triggers)
+                has_anchor_defs = any(not _is_generic_trigger(t) for t in all_trigs)
+
+                fresh_anchors: List[str] = []
+                fresh_weak: List[str] = []
+                carried_anchors: List[str] = []
+                carried_weak: List[str] = []
+                for trig in all_trigs:
+                    is_weak = _is_generic_trigger(trig)
                     if _trigger_matches(text_lower, trig):
-                        fresh_matched.append(trig)
+                        if is_weak:
+                            fresh_weak.append(trig)
+                        else:
+                            fresh_anchors.append(trig)
                     elif ctx_lower and _trigger_matches(ctx_lower, trig):
-                        carried_matched.append(f"ctx:{trig}")
+                        if is_weak:
+                            carried_weak.append(f"ctx:{trig}")
+                        else:
+                            carried_anchors.append(f"ctx:{trig}")
 
                 path_matched: List[str] = []
                 for ptrig in _split_csv(inst.path_triggers):
-                    if _trigger_matches(paths_lower, ptrig) or _trigger_matches(text_lower, ptrig):
+                    if _trigger_matches(paths_lower, ptrig, is_path=True) or _trigger_matches(text_lower, ptrig, is_path=True):
                         path_matched.append(f"path:{ptrig}")
 
+                fresh_matched = fresh_anchors + fresh_weak
                 # Require at least one fresh topic hit (prevents trickle on unrelated follow-ups)
-                if _split_csv(inst.triggers) and not fresh_matched:
+                if all_trigs and not fresh_matched:
                     continue
-                matched = fresh_matched + carried_matched + path_matched
+
+                # Specificity gate for global rules:
+                # - If a global rule defines domain/tool anchor triggers, require >=1 anchor hit
+                #   (fresh, carried session anchor, or matching path_trigger) so generic words
+                #   like '迁移', 'Button', 'overflow', 'manifest', or 'linux' never fire it alone.
+                # - If a global rule has ONLY generic triggers, require >=2 distinct fresh hits
+                #   (or a path_trigger + 1 fresh hit).
+                if not in_matching_project:
+                    if has_anchor_defs:
+                        if not fresh_anchors and not carried_anchors and not path_matched:
+                            continue
+                    elif all_trigs:
+                        if len(fresh_weak) < 2 and not path_matched:
+                            continue
+
+                matched = fresh_anchors + fresh_weak + carried_anchors + carried_weak + path_matched
                 if not matched:
                     continue
 
                 hard_guard_bonus = 0.35 if (inst.hard_guard and inst.confidence >= 0.85) else 0.0
+                weak_weight = 0.35 if in_matching_project else 0.25
                 base_hits = (
-                    len(fresh_matched)
-                    + 0.6 * len(carried_matched)
+                    len(fresh_anchors)
+                    + weak_weight * len(fresh_weak)
+                    + 0.6 * len(carried_anchors)
+                    + 0.15 * len(carried_weak)
                     + (1.5 if in_matching_project else 0.0)
                     + (0.5 if path_matched else 0.0)
                     + hard_guard_bonus
@@ -510,15 +638,20 @@ class InstinctStore:
 
         scored: List[Tuple[int, int, float, int, Instinct]] = []
         for inst in candidates:
-            haystack = f"{inst.id} {inst.domain} {inst.triggers} {inst.path_triggers}".lower()
+            domain_lower = inst.domain.lower()
+            id_lower = inst.id.lower()
             trigs = _split_csv(inst.triggers)
+            ptrigs = _split_csv(inst.path_triggers)
             hits = 0
             for tok in clean_topics:
                 if (
-                    tok in inst.domain.lower()
-                    or tok in inst.id.lower()
-                    or any(_trigger_matches(tok, t) or _trigger_matches(t.lower(), tok) for t in trigs)
-                    or _trigger_matches(haystack, tok)
+                    _trigger_matches(domain_lower, tok, is_path=True)
+                    or _trigger_matches(id_lower, tok, is_path=True)
+                    or any(
+                        _trigger_matches(tok, t) or _trigger_matches(t.lower(), tok)
+                        for t in trigs
+                    )
+                    or any(_trigger_matches(pt.lower(), tok, is_path=True) for pt in ptrigs)
                 ):
                     hits += 1
             if hits > 0:
@@ -709,20 +842,34 @@ class InstinctStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def recurring_error_candidates(self, min_count: int = 2) -> List[dict]:
+    def recurring_error_candidates(
+        self,
+        min_count: int = 2,
+        *,
+        exclude_noise: bool = True,
+        max_age_seconds: Optional[float] = None,
+    ) -> List[dict]:
+        query = (
+            "SELECT scope, tool_name, error_sig, COUNT(*) AS cnt, MAX(ts) AS last_ts, MAX(summary) AS sample "
+            "FROM observations "
+        )
+        params: List[Any] = []
+        if max_age_seconds is not None:
+            query += "WHERE ts >= ? "
+            params.append(time.time() - float(max_age_seconds))
+        query += (
+            "GROUP BY scope, tool_name, error_sig "
+            "HAVING COUNT(*) >= ? "
+            "ORDER BY cnt DESC, last_ts DESC "
+            "LIMIT 30"
+        )
+        params.append(min_count)
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT scope, tool_name, error_sig, COUNT(*) AS cnt, MAX(ts) AS last_ts, MAX(summary) AS sample
-                FROM observations
-                GROUP BY scope, tool_name, error_sig
-                HAVING COUNT(*) >= ?
-                ORDER BY cnt DESC, last_ts DESC
-                LIMIT 15
-                """,
-                (min_count,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            rows = conn.execute(query, params).fetchall()
+        out = [dict(r) for r in rows]
+        if exclude_noise:
+            out = [r for r in out if not _is_noise_error_sig(str(r.get("error_sig") or ""))]
+        return out[:15]
 
     def prune_stale(self, max_age_days: int = 90, below_confidence: float = 0.45) -> int:
         cutoff = time.time() - max_age_days * 86400
@@ -958,7 +1105,31 @@ class InstinctStore:
                         re.compile(pat)
                     except re.error as exc:
                         issues.append(f"Invalid regex in {r['id']}.{col}: {exc}")
-        return {"ok": not issues, "issues": issues, "stats": self.stats()}
+            # Audit trigger hygiene (informational warnings returned separately)
+            trigger_warnings: List[str] = []
+            active_rows = conn.execute(
+                "SELECT id, scope, triggers FROM instincts WHERE archived = 0"
+            ).fetchall()
+            for ar in active_rows:
+                raw_tr = str(ar["triggers"] or "").strip()
+                if not raw_tr:
+                    continue
+                if "," not in raw_tr and " " in raw_tr and len(raw_tr) > 24:
+                    trigger_warnings.append(
+                        f"Malformed non-CSV triggers in {ar['id']}: {raw_tr[:60]!r}"
+                    )
+                elif str(ar["scope"]).lower() == "global":
+                    parts = _split_csv(raw_tr)
+                    if parts and all(_is_generic_trigger(p) for p in parts):
+                        trigger_warnings.append(
+                            f"Global rule {ar['id']} has only generic triggers ({raw_tr[:60]})"
+                        )
+        return {
+            "ok": not issues,
+            "issues": issues,
+            "warnings": trigger_warnings,
+            "stats": self.stats(),
+        }
 
     def import_records(
         self,

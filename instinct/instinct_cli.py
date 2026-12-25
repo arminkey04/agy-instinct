@@ -14,7 +14,7 @@ if str(BASE_DIR) not in sys.path:
 
 from project_store import ProjectMemoryManager, sanitize_project_slug  # noqa: E402
 from reflex import handle_pre_invocation, handle_pre_tool  # noqa: E402
-from store import DEFAULT_DB_PATH, InstinctStore  # noqa: E402
+from store import DEFAULT_DB_PATH, InstinctStore, _is_generic_trigger, _split_csv  # noqa: E402
 
 
 def _resolve_target_store(
@@ -98,6 +98,13 @@ def cmd_add(store: InstinctStore, args: argparse.Namespace) -> int:
         evidence=args.evidence,
     )
     print(f"[SAVED -> {label}] {inst.id} (scope={inst.scope}, conf={inst.confidence:.2f}, hard_guard={inst.hard_guard})")
+    raw_tr = (args.triggers or "").strip()
+    if raw_tr and "," not in raw_tr and " " in raw_tr and len(raw_tr) > 24:
+        print("[WARN] --triggers looks like a sentence/space-separated list rather than comma-separated keywords.")
+    elif norm_scope == "global":
+        parts = _split_csv(raw_tr)
+        if parts and all(_is_generic_trigger(p) for p in parts):
+            print("[WARN] All triggers are generic words; add >=1 specific tool/library/domain anchor keyword for accurate recall.")
     return 0
 
 
@@ -506,6 +513,8 @@ def main() -> int:
         )
         for iss in report["issues"]:
             print(f"  [!] {iss}")
+        for warn in report.get("warnings") or []:
+            print(f"  [WARN] {warn}")
         return 0 if report["ok"] else 1
     if args.cmd == "export":
         target, _, _ = _resolve_target_store(store, project=args.project, create_project=False)
