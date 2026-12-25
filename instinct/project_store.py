@@ -134,6 +134,17 @@ GENERIC_STOP_TOKENS = {
 
 _ASCII_TOKEN_RE = re.compile(r"[a-z][a-z0-9_.-]{2,31}")
 
+# Non-ambiguous Tier-2 tech ecosystems that MUST persist in L1 session_context
+# so terse Turn-2 symptom follow-ups (e.g. '没有声音啊', '跑起来卡死了', '换行符不对')
+# still recall the active stack without needing the user to repeat tool names.
+CARRYABLE_ECOSYSTEM_TOKENS = frozenset(
+    {
+        "colab", "comfyui", "powershell", "kafka", "mm2", "huggingface",
+        "arco", "android", "unity", "minimax", "qwen", "docker", "systemd",
+        "playwright", "vitest", "asyncio", "websocket",
+    }
+)
+
 
 def sanitize_project_slug(raw: str) -> str:
     slug = re.sub(r"[^a-z0-9_-]+", "-", (raw or "").strip().lower()).strip("-_")
@@ -422,12 +433,12 @@ class ProjectMemoryManager:
         if not text:
             return []
         lower = text.lower()
-        vocab: Set[str] = set()
+        vocab: Set[str] = set(CARRYABLE_ECOSYSTEM_TOKENS)
         for row in self.global_domain_catalog():
             dom = row["domain"].lower().strip()
             if len(dom) >= 3 and dom not in GENERIC_STOP_TOKENS and _trigger_tier(dom) >= 2:
                 vocab.add(dom)
-        # Include ONLY Tier-3 specific anchor ASCII triggers (>=4 chars) from active global rules
+        # Include Tier-3 anchors + non-ambiguous carryable Tier-2 ecosystems from active global rules
         with self.global_store._connect() as conn:
             for r in conn.execute(
                 "SELECT triggers FROM instincts WHERE archived = 0 AND scope = 'global'"
@@ -435,9 +446,9 @@ class ProjectMemoryManager:
                 for trig in _split_csv(str(r["triggers"] or "")):
                     tl = trig.lower()
                     if (
-                        len(tl) >= 4
+                        len(tl) >= 3
                         and tl not in GENERIC_STOP_TOKENS
-                        and _trigger_tier(tl) == 3
+                        and (_trigger_tier(tl) == 3 or tl in CARRYABLE_ECOSYSTEM_TOKENS)
                         and _ASCII_TOKEN_RE.fullmatch(tl)
                     ):
                         vocab.add(tl)

@@ -1339,24 +1339,44 @@ def test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain()
         )
         assert len(out_comfy_1["injectSteps"]) == 1 and "comfyui-migrate-nodes" in out_comfy_1["injectSteps"][0]["systemMessage"]["systemMessage"]
 
-        # Add a second ComfyUI rule and verify carried 'comfyui' anchor + fresh cues recall it
+        # Add a second ComfyUI rule and verify carried 'comfyui' anchor + single terse symptom recalls it
         store.upsert(
             instinct_id="comfyui-second-rule",
             scope="global",
             domain="comfyui",
-            triggers="ComfyUI,迁移,重建",
-            action="Verify ComfyUI checkpoint paths when migrating.",
+            triggers="ComfyUI,没有声音",
+            action="Disable --fp16-intermediates on audio workflows.",
             confidence=0.90,
         )
         out_comfy_2 = handle_pre_invocation(
             store,
             {
                 "conversationId": "c_comfy_flow",
-                "lastUserInput": "现在要把它迁移重建到另一台机器",
+                "lastUserInput": "生成的视频没有声音啊",
                 "workspacePaths": [],
             },
         )
         assert len(out_comfy_2["injectSteps"]) == 1 and "comfyui-second-rule" in out_comfy_2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+        # Verify Tier-2 ecosystem ('powershell') persists across turns for terse symptom follow-ups
+        store.upsert(
+            instinct_id="ps-hang-rule",
+            scope="global",
+            domain="windows-powershell",
+            triggers="PowerShell,Start-Process,卡死",
+            action="Redirect stdout/stderr to files instead of pipes.",
+            confidence=0.88,
+        )
+        out_ps1 = handle_pre_invocation(
+            store,
+            {"conversationId": "c_ps_flow", "lastUserInput": "用PowerShell帮我写个后台脚本", "workspacePaths": []},
+        )
+        assert out_ps1["injectSteps"] == [], f"Broad Turn 1 should not prematurely fire: {out_ps1}"
+        out_ps2 = handle_pre_invocation(
+            store,
+            {"conversationId": "c_ps_flow", "lastUserInput": "跑起来直接卡死了", "workspacePaths": []},
+        )
+        assert len(out_ps2["injectSteps"]) == 1 and "ps-hang-rule" in out_ps2["injectSteps"][0]["systemMessage"]["systemMessage"], out_ps2
 
         # 5. Doctor flags malformed non-CSV sentence triggers as warnings (without failing DB integrity)
         store.upsert(

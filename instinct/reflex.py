@@ -112,6 +112,18 @@ TOPIC_PIVOT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Side-question tangents ('顺便问下', '另外问下') and explicit unrelated competing tools/stacks
+# temporarily suppress carried L1 context for this turn without wiping the active conversation stack.
+SIDE_TANGENT_RE = re.compile(
+    r"顺便问[一下]|顺便帮我|另外问[一下]|对了[，,\s]*问[一下]|\bby the way\b",
+    re.IGNORECASE,
+)
+
+COMPETING_STACK_RE = re.compile(
+    r"\b(?:chrome|firefox|safari|ffmpeg|nginx|postgres|postgresql|mysql|redis|react|vue|angular|rust|maven|spring|fastapi|django|flutter|swift|webpack|vite|express)\b",
+    re.IGNORECASE,
+)
+
 _SECRET_REDACT_RE = re.compile(
     r"((?:\$env:)?[A-Za-z0-9_]*(?:PW|PASS|PASSWORD|SECRET|TOKEN|API_KEY|ACCESS_KEY|BOT_?ID|COOKIE)[A-Za-z0-9_]*\s*=\s*)(?:'[^']*'|\"[^\"]*\"|[^'\"\s;]+)"
     r"|(\"(?:password|passwd|secret|token|api_?key|access_?key|bot_?id)\"\s*:\s*)\"[^\"]*\""
@@ -545,6 +557,18 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
         if conv_id:
             store.clear_session_context(conv_id, keep_assistant_step=new_step)
 
+    # On side-question tangents ('顺便问下...') or when the user introduces a competing
+    # unrelated stack/app (e.g. Chrome/React/ffmpeg/PostgreSQL not in prior_ctx), suppress
+    # carried L1 context for THIS turn so stale ecosystems don't misfire.
+    suppress_carry_this_turn = False
+    if intent_user_text and not is_topic_pivot:
+        if SIDE_TANGENT_RE.search(intent_user_text):
+            suppress_carry_this_turn = True
+        else:
+            comp_matches = [m.group(0).lower() for m in COMPETING_STACK_RE.finditer(intent_user_text)]
+            if comp_matches and all(cm not in prior_ctx.lower() for cm in comp_matches):
+                suppress_carry_this_turn = True
+
     # ONLY treat assistant tokens as fresh recall input when the user explicitly adopts
     # the assistant's proposed plan/option (and is not declining or pivoting).
     # Otherwise keep novel_asst_tokens strictly in carried session_context so unrelated
@@ -552,12 +576,13 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
     adopt_asst = bool(
         novel_asst_tokens
         and intent_user_text
+        and not suppress_carry_this_turn
         and ADOPT_PROPOSAL_RE.search(intent_user_text)
         and not DECLINE_OR_PIVOT_RE.search(intent_user_text)
     )
     active_asst_fresh = novel_asst_tokens if adopt_asst else []
     fresh_tokens = list(dict.fromkeys(user_tokens + active_asst_fresh))
-    carried_ctx = "\n".join(part for part in (prior_ctx, "\n".join(novel_asst_tokens)) if part)
+    carried_ctx = "" if suppress_carry_this_turn else "\n".join(part for part in (prior_ctx, "\n".join(novel_asst_tokens)) if part)
     fresh_text = "\n".join(part for part in (salient_user_text, " ".join(active_asst_fresh)) if part)
 
     recalled_global = (
@@ -614,8 +639,9 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
                 f"— run: {_cli_invocation()} brief --project {proj_slug}"
             )
 
-    # L3 Global Domain overflow pointer: when active domain(s) exceed Top-3, tell agent to pull full brief
-    if fresh_tokens:
+    # L3 Global Domain overflow pointer: only emit when this turn actually recalled at least 1 rule
+    # (prevents spurious [INSTINCT BRIEF] on benign queries like 'PowerShell看最大的10个文件').
+    if fresh_tokens and recalled:
         total_dom, hg_dom = store.count_topic_matches(fresh_tokens, scope_filter="global")
         if total_dom >= 4:
             top_toks = ",".join(fresh_tokens[:4])

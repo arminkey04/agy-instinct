@@ -95,8 +95,9 @@ GENERIC_WEAK_TRIGGERS = frozenset(
         "验证", "运行", "执行", "下载", "上传", "同步", "备份", "恢复", "清理",
         "打包", "发布", "权限", "密码", "登录", "连接", "断开", "插件", "模块",
         "依赖", "版本", "升级", "降级", "兼容", "冲突", "性能", "慢", "卡",
-        "崩", "挂", "按钮", "单引号", "双引号", "引号", "看日志", "控制台",
-        "裁切", "后台服务", "注册服务", "开机自启", "中文乱码", "无声", "遮罩",
+        "崩", "挂", "卡死", "撤回", "按钮", "单引号", "双引号", "引号", "看日志",
+        "控制台", "裁切", "后台服务", "注册服务", "开机自启", "中文乱码", "无声",
+        "遮罩", "换行符", "不换行", "颜色改不了", "二进制", "偏移量",
         # Additional generic technical words that must never form standalone anchors
         "service", "runtime", "detail", "side", "inline", "interface", "missing",
         "atomic", "swap", "link", "primary", "google", "drive", "typescript",
@@ -126,6 +127,20 @@ ECOSYSTEM_CONTEXT_TRIGGERS = frozenset(
         "f32le", "int8", "fp8", "bf16", "5090", "blackwell", "27b",
         "sm_80", "sm_120", "nvfp4", "ptx", "jit", "tpu", "v6e", "gguf",
         "subprocess.run", "subprocess.popen",
+    }
+)
+
+# Failure-symptom sub-tier (weight 0.55): CANNOT fire solo (0.55 < 1.0),
+# but pairs with a carried L1 Tier-2 ecosystem (0.45 + 0.55 = 1.00) so terse
+# "you said it's done, I checked and hit symptom X" follow-ups recall accurately,
+# while ordinary generic words (linux, windows, script, audio, button = 0.35) do NOT.
+SYMPTOM_TRIGGERS = frozenset(
+    {
+        "没有声音", "无声", "silent", "卡死", "卡住", "加载慢", "看不到日志",
+        "换行符", "crlf", "未送达", "单引号", "双引号", "不换行", "溢出", "越界",
+        "漏翻", "未翻译", "中文乱码", "乱码", "裁切", "爆盘", "磁盘满", "断连",
+        "连线消失", "编译卡住", "内存溢出", "hang", "deadlock", "mojibake",
+        "左宽右窄", "超出框", "无输出", "颜色改不了",
     }
 )
 
@@ -778,6 +793,17 @@ class InstinctStore:
                         else:
                             carried_t1.append(f"ctx:{trig}")
 
+                # Domain-level carried context grounding: if L1 session_context carries this rule's
+                # ecosystem domain (e.g. ctx='kafka' for domain='kafka' whose triggers only name
+                # internal topics like 'mm2-offset-syncs'), grant 1 carried Tier-2 credit.
+                if ctx_lower and not carried_t3 and not carried_t2:
+                    dom_clean = inst.domain.lower().strip()
+                    if dom_clean and _trigger_tier(dom_clean) >= 2 and _trigger_matches(ctx_lower, dom_clean):
+                        carried_t2.append(f"ctx_dom:{dom_clean}")
+
+                # Match path_triggers against actual workspace paths; also allow explicit
+                # file-glob path_triggers (e.g. '*.test.tsx', '*mm2*.go') to match filenames
+                # mentioned in user text. Never match bare word path_triggers against prose.
                 path_matched: List[str] = []
                 has_glob_path_hit = False
                 for ptrig in _split_csv(inst.path_triggers):
@@ -796,11 +822,28 @@ class InstinctStore:
                 fts_entry = fts_map.get(inst.id)
                 fts_toks = fts_entry[1] if fts_entry else []
 
-                # Compute weighted specificity score
-                def _t1_weight(tok: str) -> float:
-                    return 0.20 if _BARE_NUMERIC_TRIGGER_RE.fullmatch(tok.strip().lower()) else 0.35
+                # Compute weighted specificity score with symptom sub-tier:
+                # - Concrete failure symptom (SYMPTOM_TRIGGERS): 0.55 (pairs with carried_t2=0.45 -> 1.00)
+                # - Ordinary generic Tier-1 word: 0.35 (capped at 0.45 total when relying solely on carried_t2,
+                #   so 0.45 + 0.45 = 0.90 < 1.0 prevents cross-turn leaks like ctx=powershell + 'Linux'/'script')
+                # - Bare number (404/403/137): 0.20
+                def _is_symptom(tok: str) -> bool:
+                    return tok.strip().lower() in SYMPTOM_TRIGGERS
 
-                fresh_t1_w = sum(_t1_weight(t) for t in fresh_t1)
+                def _t1_weight(tok: str) -> float:
+                    tl = tok.strip().lower()
+                    if tl in SYMPTOM_TRIGGERS:
+                        return 0.55
+                    if _BARE_NUMERIC_TRIGGER_RE.fullmatch(tl):
+                        return 0.20
+                    return 0.35
+
+                fresh_symp_w = sum(0.55 for t in fresh_t1 if _is_symptom(t))
+                fresh_gen_w = sum(_t1_weight(t) for t in fresh_t1 if not _is_symptom(t))
+                # Cap non-symptom generic Tier-1 contribution when relying ONLY on carried L1 context
+                if not fresh_t3 and not fresh_t2 and not fresh_symp_w and (carried_t2 or carried_t3):
+                    fresh_gen_w = min(0.45, fresh_gen_w)
+                fresh_t1_w = fresh_symp_w + fresh_gen_w
                 carried_t1_w = sum(0.15 * _t1_weight(t.split(":", 1)[1]) for t in carried_t1)
                 path_bonus = 0.75 if has_glob_path_hit else (0.35 if path_matched else 0.0)
                 # Explicit file-glob path match (e.g. '*.test.tsx') corroborated by a trigger sub-token (e.g. 'fixture')
@@ -815,7 +858,7 @@ class InstinctStore:
                     + 0.65 * len(fresh_t2)
                     + fresh_t1_w
                     + 0.70 * len(carried_t3)
-                    + 0.40 * len(carried_t2)
+                    + 0.45 * len(carried_t2)
                     + carried_t1_w
                     + path_bonus
                 )
@@ -823,7 +866,7 @@ class InstinctStore:
                 # FTS5 secondary rescue: catches prose-sentence L2 triggers (e.g. Wails/Phobos)
                 # and paraphrased multi-term queries whose terms appear in domain/triggers.
                 # For L3 global rules, ONLY check domain + triggers (not generic words in id)
-                # and require a domain-aligned or >=2 Tier-2/3 trigger match.
+                # and require at least one Tier-3 trigger hit (not two broad Tier-2 nouns like kafka+mm2).
                 fts_rescued = False
                 if fts_toks:
                     if in_matching_project:
@@ -843,7 +886,7 @@ class InstinctStore:
                                 _trigger_matches(text_lower, dp) for dp in dom_parts
                             )
                             td_tiers = [_trigger_tier(tok) for tok in td_hits]
-                            if has_dom_match and (any(t == 3 for t in td_tiers) or sum(1 for t in td_tiers if t >= 2) >= 2):
+                            if has_dom_match and any(t == 3 for t in td_tiers):
                                 fts_rescued = True
 
                 # Gate: require at least one fresh hit (trigger, FTS rescue, or corroborated file-glob path)
@@ -852,8 +895,15 @@ class InstinctStore:
 
                 if not fts_rescued:
                     if in_matching_project:
-                        # Active L2 project DB: still prevent single weak word (e.g. 'filter') from misfiring
+                        # Active L2 project DB: prevent single weak word OR single bare Tier-2 ecosystem
+                        # noun (e.g. 'arco' alone with no symptom/cue) from firing prematurely.
                         if has_non_weak_defs:
+                            bare_single_t2 = (
+                                not fresh_t3 and len(fresh_t2) == 1 and not fresh_t1
+                                and not carried_t3 and not carried_t2 and not path_matched
+                            )
+                            if bare_single_t2:
+                                continue
                             if not (fresh_t3 or fresh_t2 or carried_t3 or carried_t2 or path_matched or len(fresh_t1) >= 2):
                                 continue
                         elif len(fresh_t1) < 1:
