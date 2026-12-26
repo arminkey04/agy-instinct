@@ -1,4 +1,4 @@
-# AGY Instinct（`v0.2.0`）
+# AGY Instinct（`v0.3.0`）
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -8,9 +8,17 @@ AGY Instinct 让 AI 编程助手在跨项目、跨技术栈的长期协作中不
 
 ---
 
-## 为什么升级到 v0.2.0？
+## v0.3.0 核心升级
 
-单纯往 Markdown 里堆教训一定会臃肿截断；而把所有历史教训平铺进一张表、仅靠 `PreInvocation` Top-3 关键词抽签召回，只要某个领域（如 Colab/ComfyUI、K8s、Docker）攒满 15~25 条坑，必然出现漏召回。**v0.2.0** 从机制上一次性解决这些问题：
+1. **三层触发特异性 + 单轮去重门控**：严格区分通用弱词 / 生态上下文词 / 强特征词，引入 `prompt_sig` 单轮门控根治执行中途重复刷屏，新增完工后简短报错追问的 L1 症状子层与 CJK 安全的跨技术栈冲突护栏，落盘前自动脱敏敏感字段。
+2. **可选本地 Cross-Encoder 重排侧车（`C3v2_lean`）**：大幅提升口语化与零字面命中场景的召回率且几乎不增加误报（`bge-reranker-base` int8 ONNX，纯 CPU / 0 显存，本地独立进程闲置 15 分钟自动退出释放内存，Hook 侧 100% 纯标准库 fail-open 通信，支持 `instinct_cli.py reranker setup` SHA-256 校验一键安装）。
+3. **Stop-gate 与安装器加固**：精准打通 L2/L3 Stop-gate 闭环，`install.py` 增加 Windows 监听目录安全原地覆盖升级，新增新规则双语症状写法引导。
+
+---
+
+## 为什么采用 4 层 SQLite（v0.2.0+）？
+
+单纯往 Markdown 里堆教训一定会臃肿截断；而把所有历史教训平铺进一张表、仅靠 `PreInvocation` Top-3 关键词抽签召回，只要某个领域（如 Colab/ComfyUI、K8s、Docker）攒满 15~25 条坑，必然出现漏召回。AGY Instinct 从机制上一次性解决这些问题：
 
 1. **4 层纯 SQLite 记忆架构（零 Markdown 臃肿）**：明确隔离运行时态、会话短期态、项目独立长期库、全局领域长期库。
 2. **新项目自动独立建库**：在任意新项目目录开始对话时，自动在 `~/.gemini/config/instinct/projects/<slug>.db` 初始化独立 SQLite 数据库（位于项目 Git 目录之外，跨项目物理零泄漏）。
@@ -76,7 +84,7 @@ python3 install.py
 git clone https://github.com/arminkey04/agy-instinct.git ~/.gemini/config/plugins/agy-instinct
 ```
 
-或从 [GitHub Releases](https://github.com/arminkey04/agy-instinct/releases) 下载 `agy-instinct-v0.2.0.zip`，解压后执行 `python install.py`。
+或从 [GitHub Releases](https://github.com/arminkey04/agy-instinct/releases) 下载 `agy-instinct-v0.3.0.zip`，解压后执行 `python install.py`。
 
 > **提示**：新增的 `SessionStart` hook 与新发现的 `instinct` Skill 会在你下一次新开会话（或重加载插件）后生效。
 
@@ -131,7 +139,7 @@ python -X utf8 "$CLI" reranker disable
 
 ```text
 agy-instinct/
-├── plugin.json               # Antigravity 原生插件清单（v0.2.0）
+├── plugin.json               # Antigravity 原生插件清单（v0.3.0）
 ├── hooks.json                # 5 阶段生命周期 Hook（SessionStart / PreInvocation / PreToolUse / PostToolUse / Stop）
 ├── install.py                # 跨平台一键安装 / 升级 / 卸载 + 自检脚本
 ├── assets/logo.svg           # 插件图标

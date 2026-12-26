@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform installer for the Antigravity `agy-instinct` v0.2.0 plugin.
+"""Cross-platform installer for the Antigravity `agy-instinct` v0.3.0 plugin.
 
 Supports Windows, macOS, and Linux using Python 3.8+ standard library only.
 - Installs the native Antigravity plugin into ~/.gemini/config/plugins/agy-instinct/
@@ -24,7 +24,7 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MIN_PYTHON = (3, 8)
 PLUGIN_DIR_NAME = "agy-instinct"
 HOOK_GROUP_NAME = "native-instinct-engine"

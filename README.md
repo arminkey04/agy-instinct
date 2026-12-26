@@ -1,4 +1,4 @@
-# AGY Instinct (`v0.2.0`)
+# AGY Instinct (`v0.3.0`)
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -8,9 +8,17 @@ AGY Instinct keeps AI coding agents from repeating past mistakes across projects
 
 ---
 
-## Why v0.2.0?
+## What's New in v0.3.0
 
-Flat Markdown memory files inevitably bloat and get truncated, while flat Top-3 keyword hooks turn recall into a lottery once a domain accumulates 15+ pitfalls. **v0.2.0** solves both structurally:
+1. **Precision-Hardened 3-Tier Recall & Per-Turn Gating** — separates generic/ecosystem/specific triggers, gates `PreInvocation` once per user turn (`prompt_sig`) to eliminate mid-turn spam, adds an L1 post-work symptom sub-tier with a CJK-safe competing-stack guard, and redacts sensitive literals before persistence.
+2. **Optional Local Cross-Encoder Reranker Sidecar (`C3v2_lean`)** — boosts colloquial and zero-literal prompt recall while keeping false positives near zero (`bge-reranker-base` int8 ONNX, CPU-only / 0 VRAM, detached localhost daemon with 900s idle auto-exit, pure-stdlib fail-open hook IPC, SHA-256 verified setup via `instinct_cli.py reranker setup`).
+3. **Stop-Gate & Installer Hardening** — accurate L2/L3 Stop-gate resolution, Windows watched-directory safe in-place upgrades in `install.py`, and bilingual symptom guidance for newly captured rules.
+
+---
+
+## Why 4-Layer SQLite (v0.2.0+)?
+
+Flat Markdown memory files inevitably bloat and get truncated, while flat Top-3 keyword hooks turn recall into a lottery once a domain accumulates 15+ pitfalls. AGY Instinct solves both structurally:
 
 1. **4-Layer SQLite Architecture (Zero Markdown Bloat)** — clean separation between runtime state, per-session topic context, per-project isolated DBs, and domain-indexed global DB.
 2. **Auto-Initialized Isolated Per-Project Databases** — starting a conversation in any new project automatically creates `~/.gemini/config/instinct/projects/<slug>.db` (outside your Git repo, zero cross-project leakage).
@@ -76,7 +84,7 @@ Since the repository root is itself a valid native Antigravity plugin (`plugin.j
 git clone https://github.com/arminkey04/agy-instinct.git ~/.gemini/config/plugins/agy-instinct
 ```
 
-Or download `agy-instinct-v0.2.0.zip` from [GitHub Releases](https://github.com/arminkey04/agy-instinct/releases), extract it, and run `python install.py`.
+Or download `agy-instinct-v0.3.0.zip` from [GitHub Releases](https://github.com/arminkey04/agy-instinct/releases), extract it, and run `python install.py`.
 
 > **Note:** New `SessionStart` hooks and newly discovered skills take effect starting on your next conversation (or after Antigravity reloads plugins).
 
@@ -131,7 +139,7 @@ python -X utf8 "$CLI" reranker disable
 
 ```text
 agy-instinct/
-├── plugin.json               # Antigravity native plugin manifest (v0.2.0)
+├── plugin.json               # Antigravity native plugin manifest (v0.3.0)
 ├── hooks.json                # 5 lifecycle hooks (SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop)
 ├── install.py                # Cross-platform installer / upgrader / uninstaller + smoke verifier
 ├── assets/logo.svg           # Plugin icon

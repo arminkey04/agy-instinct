@@ -1,8 +1,8 @@
 {
   "name": "agy-instinct",
   "displayName": "AGY Instinct (4-Layer Memory & Guards)",
-  "version": "0.2.0",
-  "description": "Zero-dependency 4-layer SQLite instinct memory engine for Antigravity: auto-initialized isolated per-project DBs, domain-indexed global memory with proactive brief skill, GateGuard, Hookify, and PreToolUse + Stop chat code-block hard-guards.",
+  "version": "0.3.0",
+  "description": "Zero-dependency 4-layer SQLite instinct memory & guardrail plugin for Antigravity: isolated per-project DBs, 3-tier specificity recall with optional local ONNX Cross-Encoder reranker sidecar, proactive brief skill, GateGuard, Hookify, and PreToolUse + Stop code-block hard-guards.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "arminkey04",
