@@ -141,7 +141,8 @@ CARRYABLE_ECOSYSTEM_TOKENS = frozenset(
     {
         "colab", "comfyui", "powershell", "kafka", "mm2", "huggingface",
         "arco", "android", "unity", "minimax", "qwen", "docker", "systemd",
-        "playwright", "vitest", "asyncio", "websocket",
+        "playwright", "vitest", "asyncio", "websocket", "gmod", "svg",
+        "wolf", "pymupdf",
     }
 )
 

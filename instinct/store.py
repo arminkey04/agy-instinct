@@ -41,7 +41,7 @@ GENERIC_WEAK_TRIGGERS = frozenset(
     {
         # Generic English dev/UI/OS/log words
         "setup", "install", "installer", "build", "debug", "error", "check",
-        "test", "tests", "script", "edit", "read", "write", "file", "files",
+        "test", "tests", "pytest", "script", "edit", "read", "write", "file", "files",
         "code", "path", "paths", "config", "local", "server", "client",
         "model", "models", "prompt", "memory", "plan", "task", "general",
         "workflow", "engineering", "update", "restart", "upgrade",
@@ -118,7 +118,7 @@ ECOSYSTEM_CONTEXT_TRIGGERS = frozenset(
         "wolf", "h3", "l4", "transformers", "kafka", "systemd", "dockerfile",
         "makefile", "vitest", "tsc", "asyncio", "websocket", "umount",
         "0xc0000005", "playwright", "screenshot", "qwen", "a100", "cuda",
-        "arco", "android", "unity", "gameobject", "minimax", "mm2",
+        "arco", "android", "安卓", "unity", "gameobject", "minimax", "mm2", "gmod",
         "huggingface", "nfs", "symlink", "dark mode", "暗色模式", "拓扑",
         "大区", "生产", "发版", "deploy", "先不用", "等确定", "git diff",
         "subagent", "docker", "tokenizer", "pip cache", "fast_disk=false",
@@ -1047,6 +1047,17 @@ class InstinctStore:
                     "INSERT OR REPLACE INTO session_injections (conversation_id, instinct_id, injected_at) VALUES (?, ?, ?)",
                     (conversation_id, inst_id, now),
                 )
+
+    def already_injected_ids(self, conversation_id: str) -> set:
+        """Return set of instinct IDs already injected in `conversation_id`."""
+        if not conversation_id:
+            return set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT instinct_id FROM session_injections WHERE conversation_id = ?",
+                (conversation_id,),
+            ).fetchall()
+        return {str(r["instinct_id"]) for r in rows}
 
     def mark_injected(self, conversation_id: str, instinct_ids: Sequence[str]) -> None:
         """Record only instincts that actually fit into the injected prompt budget."""

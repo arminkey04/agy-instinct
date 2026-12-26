@@ -141,7 +141,11 @@ def _ignore_copy(_dir: str, names: List[str]) -> List[str]:
 def _copy_plugin_bundle(src_root: Path, plugin_dest: Path) -> None:
     plugin_dest.parent.mkdir(parents=True, exist_ok=True)
     if plugin_dest.exists():
-        shutil.rmtree(plugin_dest)
+        try:
+            shutil.rmtree(plugin_dest)
+        except PermissionError:
+            # Windows IDE file watchers may lock the top-level plugin dir -> sync files in-place
+            pass
     plugin_dest.mkdir(parents=True, exist_ok=True)
     for entry in BUNDLE_ENTRIES:
         src = src_root / entry
@@ -149,7 +153,7 @@ def _copy_plugin_bundle(src_root: Path, plugin_dest: Path) -> None:
         if not src.exists():
             continue
         if src.is_dir():
-            shutil.copytree(src, dst, ignore=_ignore_copy)
+            shutil.copytree(src, dst, ignore=_ignore_copy, dirs_exist_ok=True)
         else:
             shutil.copy2(src, dst)
 

@@ -14,6 +14,18 @@ if str(BASE_DIR) not in sys.path:
 
 from project_store import ProjectMemoryManager, resolve_project_identity, sanitize_project_slug  # noqa: E402
 from reflex import handle_pre_invocation, handle_pre_tool  # noqa: E402
+from reranker_client import (  # noqa: E402
+    DEFAULT_IDLE_TIMEOUT_SEC,
+    DEFAULT_THREADS,
+    download_and_setup_model,
+    load_reranker_config,
+    ping_daemon,
+    save_reranker_config,
+    score_pairs_fail_open,
+    spawn_daemon_async,
+    stop_daemon,
+    verify_model_dir,
+)
 from store import DEFAULT_DB_PATH, InstinctStore, _is_generic_trigger, _split_csv  # noqa: E402
 
 
@@ -113,6 +125,8 @@ def cmd_add(store: InstinctStore, args: argparse.Namespace) -> int:
         parts = _split_csv(raw_tr)
         if parts and all(_is_generic_trigger(p) for p in parts):
             print("[WARN] All triggers are generic words; add >=1 specific tool/library/domain anchor keyword for accurate recall.")
+    if not any("\u4e00" <= ch <= "\u9fff" for ch in inst.action):
+        print("[TIP] Future rules recall colloquial Chinese much better when --action includes a concise 15-25 char Chinese visible-symptom phrase (e.g. '中文症状: ...').")
     return 0
 
 
@@ -239,11 +253,28 @@ def cmd_recall(store: InstinctStore, args: argparse.Namespace) -> int:
     by_id = {it.instinct.id: it for it in scored_p}
     for it in scored_g:
         by_id.setdefault(it.instinct.id, it)
-    scored = sorted(
+    b0_merged = sorted(
         by_id.values(),
         key=lambda s: (s.score, s.instinct.confidence, s.instinct.hits),
         reverse=True,
-    )[: args.top_k]
+    )
+    from reflex import _extract_intent_text
+    from semantic_recall import refine_recall_with_reranker
+
+    proj_pool = pstore.list_all(include_archived=False) if pstore is not None else []
+    glob_pool = [r for r in store.list_all(include_archived=False) if r.scope.lower() == "global"]
+    scored = refine_recall_with_reranker(
+        config_dir=store.db_path.parent,
+        salient_text=salient_text,
+        intent_text=_extract_intent_text(args.text),
+        b0_items=b0_merged,
+        project_rules_pool=proj_pool,
+        global_rules_pool=glob_pool,
+        grounded_tokens=set(mgr.extract_domain_tokens(salient_text)),
+        has_prior_context=False,
+        suppress_carry=False,
+        top_k=args.top_k,
+    )
     if not scored:
         print("(No instincts triggered for this input — 0 tokens injected.)")
         return 0
@@ -297,6 +328,99 @@ def cmd_observations(store: InstinctStore, args: argparse.Namespace) -> int:
     for r in rows:
         print(f"  #{r['seq']} [{r['scope']}] {r['tool_name']}: {r['summary']}")
     return 0
+
+
+def cmd_reranker(store: InstinctStore, args: argparse.Namespace) -> int:
+    import time as _time
+
+    cfg_dir = store.db_path.parent
+    subcmd = args.rr_cmd
+    if subcmd == "status":
+        cfg = load_reranker_config(cfg_dir)
+        health = ping_daemon(cfg_dir, timeout_sec=0.2)
+        print(f"config_dir : {cfg_dir}")
+        print(f"enabled    : {bool(cfg)}")
+        if cfg:
+            print(f"model_dir  : {cfg['model_dir']}")
+            print(f"idle_sec   : {cfg['idle_timeout_sec']}  threads={cfg['threads']}  rpc_timeout_ms={cfg['rpc_timeout_ms']}")
+            ver = verify_model_dir(Path(cfg["model_dir"]))
+            print(f"model_ok   : {ver['ok']}")
+        print(f"daemon     : {json.dumps(health, ensure_ascii=False) if health else 'not running (cold)'}")
+        return 0
+    if subcmd == "setup":
+        model_dir = args.model_dir if args.model_dir is not None else (cfg_dir / "models" / "bge-reranker-base")
+        res = download_and_setup_model(
+            cfg_dir,
+            model_dir,
+            mirror=args.mirror,
+            idle_timeout_sec=args.idle_timeout,
+            threads=args.threads,
+        )
+        print(f"[RERANKER READY] {json.dumps(res, ensure_ascii=False)}")
+        return 0
+    if subcmd == "enable":
+        model_dir = args.model_dir.expanduser().resolve()
+        ver = verify_model_dir(model_dir)
+        if not ver["ok"]:
+            print(f"[ERR] Model verification failed in {model_dir}: {json.dumps(ver, ensure_ascii=False)}")
+            return 1
+        cfg = {
+            "enabled": True,
+            "model_dir": str(model_dir),
+            "idle_timeout_sec": int(args.idle_timeout),
+            "threads": max(1, min(8, int(args.threads))),
+            "rpc_timeout_ms": 500,
+        }
+        p = save_reranker_config(cfg_dir, cfg)
+        print(f"[RERANKER ENABLED] config={p} model_dir={model_dir}")
+        return 0
+    if subcmd == "disable":
+        stop_daemon(cfg_dir)
+        cfg_path = cfg_dir / "reranker.json"
+        if cfg_path.is_file():
+            try:
+                cur = json.loads(cfg_path.read_text(encoding="utf-8"))
+                cur["enabled"] = False
+                save_reranker_config(cfg_dir, cur)
+            except Exception:
+                save_reranker_config(cfg_dir, {"enabled": False})
+        else:
+            save_reranker_config(cfg_dir, {"enabled": False})
+        print("[RERANKER DISABLED] Daemon stopped; PreInvocation will run pure zero-dep B0.")
+        return 0
+    if subcmd == "stop":
+        ok = stop_daemon(cfg_dir)
+        print("[STOPPED] Reranker daemon stopped." if ok else "(Reranker daemon was not running.)")
+        return 0
+    if subcmd == "smoke":
+        cfg = load_reranker_config(cfg_dir)
+        if not cfg:
+            print("[ERR] Reranker is not enabled or model files are missing. Run `reranker setup` or `reranker enable`.")
+            return 1
+        if not ping_daemon(cfg_dir, timeout_sec=0.15):
+            spawn_daemon_async(cfg_dir, cfg)
+            for _ in range(40):
+                _time.sleep(0.15)
+                if ping_daemon(cfg_dir, timeout_sec=0.15):
+                    break
+        health = ping_daemon(cfg_dir, timeout_sec=0.2)
+        if not health:
+            print("[ERR] Reranker daemon failed to become ready (check onnxruntime/numpy install).")
+            return 1
+        t0 = _time.perf_counter()
+        probs = score_pairs_fail_open(
+            cfg_dir,
+            "(comfyui) 导出的视频完全没声啊静音了",
+            [
+                "[colab-comfyui] Keep ComfyUI VHS/LTXV audio pipeline in fp32 to prevent silent output",
+                "[colab] Colab Pro monthly compute units billing quota check",
+            ],
+            cfg=cfg,
+        )
+        dt = (_time.perf_counter() - t0) * 1000.0
+        print(f"[SMOKE OK] daemon_pid={health['pid']} port={health['port']} warm_rpc={dt:.1f}ms probs={probs}")
+        return 0 if (probs and probs[0] > 0.8 and probs[1] < 0.2) else 1
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -392,6 +516,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("projects", help="Show instinct counts and stats grouped by project scope")
     sub.add_parser("doctor", help="Audit SQLite integrity, FTS5 sync, guard regexes, hooks.json, and disk space")
+
+    p_rr = sub.add_parser("reranker", help="Manage optional local Cross-Encoder reranker sidecar")
+    rr_sub = p_rr.add_subparsers(dest="rr_cmd", required=True)
+    rr_sub.add_parser("status", help="Show reranker config, model verification, and daemon health")
+    p_rr_setup = rr_sub.add_parser("setup", help="Download/verify bge-reranker-base int8 ONNX and enable sidecar")
+    p_rr_setup.add_argument("--model-dir", type=Path, default=None, help="Directory to store/use model files")
+    p_rr_setup.add_argument("--mirror", choices=("hf-mirror", "huggingface"), default="hf-mirror")
+    p_rr_setup.add_argument("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT_SEC)
+    p_rr_setup.add_argument("--threads", type=int, default=DEFAULT_THREADS)
+    p_rr_en = rr_sub.add_parser("enable", help="Enable reranker using an existing local model directory")
+    p_rr_en.add_argument("--model-dir", type=Path, required=True)
+    p_rr_en.add_argument("--idle-timeout", type=int, default=DEFAULT_IDLE_TIMEOUT_SEC)
+    p_rr_en.add_argument("--threads", type=int, default=DEFAULT_THREADS)
+    rr_sub.add_parser("disable", help="Disable reranker sidecar and stop running daemon")
+    rr_sub.add_parser("stop", help="Stop running reranker daemon (will auto-start again on next turn if enabled)")
+    rr_sub.add_parser("smoke", help="Start warm daemon and run a live latency + relevance smoke check")
+
     p_exp = sub.add_parser("export", help="Export active instincts as JSON")
     p_exp.add_argument("--project", default="", help="Export an isolated L2 project DB instead of global DB")
     p_imp = sub.add_parser("import", help="Import instincts from a JSON export file (auto-routes project:* to L2 DBs)")
@@ -548,17 +689,25 @@ def main() -> int:
         st = report["stats"]
         proj_cnt = len(report.get("projects") or [])
         proj_rules = sum(p["stats"]["active"] for p in (report.get("projects") or []))
+        rr_cfg = load_reranker_config(store.db_path.parent)
+        if rr_cfg:
+            rr_health = ping_daemon(store.db_path.parent, timeout_sec=0.15)
+            rr_lbl = f"enabled(warm:p={rr_health['port']})" if rr_health else "enabled(cold)"
+        else:
+            rr_lbl = "disabled"
         status_str = "HEALTHY" if report["ok"] else "ISSUES FOUND"
         print(
             f"[DOCTOR: {status_str}] global={st['active']} (guards={st['hard_guards']}) "
             f"project_dbs={proj_cnt} (rules={proj_rules}) obs={st['observations']} "
-            f"db={st['db_bytes']/1024:.1f}KB free_disk={free_gb}GiB"
+            f"db={st['db_bytes']/1024:.1f}KB free_disk={free_gb}GiB reranker={rr_lbl}"
         )
         for iss in report["issues"]:
             print(f"  [!] {iss}")
         for warn in report.get("warnings") or []:
             print(f"  [WARN] {warn}")
         return 0 if report["ok"] else 1
+    if args.cmd == "reranker":
+        return cmd_reranker(store, args)
     if args.cmd == "export":
         target, _, _ = _resolve_target_store(store, project=args.project, create_project=False)
         data = [inst.__dict__ for inst in target.list_all(include_archived=False)]

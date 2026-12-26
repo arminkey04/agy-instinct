@@ -1482,6 +1482,158 @@ def test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain()
             assert leaked not in pend2["snippet"], f"Secret {leaked!r} leaked into pending_lesson: {pend2}"
 
 
+def test_semantic_reranker_sidecar_and_six_invariants() -> None:
+    """Verify all 6 adversarial-review invariants + fail-open behavior for C3v2_lean."""
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / "instincts.db"
+        store = InstinctStore(db)
+        mgr = ProjectMemoryManager(store)
+
+        # Seed global rules (hard T3, re:, soft T2, GMod Tier-2)
+        store.upsert(
+            instinct_id="go-singleflight-detach",
+            scope="global",
+            domain="go-backend",
+            triggers="singleflight,coalesce,WithoutCancel,context canceled",
+            action="Detach from first caller context in Go singleflight probes.",
+            confidence=0.92,
+        )
+        store.upsert(
+            instinct_id="re-disk-fatal",
+            scope="global",
+            domain="ops",
+            triggers=r"re:err_\S+_fatal",
+            action="Check disk mount on err_*_fatal.",
+            confidence=0.90,
+        )
+        store.upsert(
+            instinct_id="comfyui-fp16-silent-audio",
+            scope="global",
+            domain="colab-comfyui",
+            triggers="ComfyUI,VHS,fp16,没有声音",
+            action="Keep ComfyUI VHS audio pipeline in fp32 to prevent silent output.",
+            confidence=0.92,
+        )
+        store.upsert(
+            instinct_id="gmod-lightwarp-polish",
+            scope="global",
+            domain="gmod-porting",
+            triggers="gmod,lightwarptexture,studiomdl,vta",
+            action="Avoid bright lightwarp values in GMod Source models.",
+            confidence=0.88,
+        )
+        # Seed compact L2 project (<=12 pure-English rules -> must bypass BM25 starvation!)
+        pstore, _ = mgr.ensure_project_db("mini-app", str(Path(td) / "mini-app"))
+        pstore.upsert(
+            instinct_id="mini-app-icon-id3",
+            scope="project:mini-app",
+            domain="desktop",
+            triggers="Wails,icon,resource id 3,winres",
+            action="Use Windows icon resource ID 3 so taskbar and titlebar icons match Explorer.",
+            confidence=0.90,
+        )
+
+        # Invariant 1 & 2: NEVER kill B0 hard T3 hits on substrings like '取消'/'跳过'/'提交推送',
+        # and NEVER allow Cross-Encoder to veto deterministic T3 or re: hits (even if prob=0.001!).
+        def low_scorer(q: str, docs: list, max_len: int) -> list:
+            return [0.001] * len(docs)
+
+        out_t3 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_t3",
+                "lastUserInput": "Go里用singleflight合并请求，第一个浏览器取消了导致全断了",
+                "workspacePaths": [],
+                "_test_reranker_scorer": low_scorer,
+            },
+        )
+        assert out_t3["injectSteps"] and "go-singleflight-detach" in out_t3["injectSteps"][0]["systemMessage"]["systemMessage"], out_t3
+
+        out_re = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_re",
+                "lastUserInput": "日志里出现 err_disk0_fatal 直接退出了",
+                "workspacePaths": [],
+                "_test_reranker_scorer": low_scorer,
+            },
+        )
+        assert out_re["injectSteps"] and "re-disk-fatal" in out_re["injectSteps"][0]["systemMessage"]["systemMessage"], out_re
+
+        # Invariant 2b: GMod moved to Tier-2 -> bare benign GMod Workshop question does NOT fire B0!
+        out_gmod_neg = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_gmod",
+                "lastUserInput": "GMod创意工坊封面图分辨率官方推荐多少乘多少",
+                "workspacePaths": [],
+                "_test_reranker_scorer": low_scorer,
+            },
+        )
+        assert out_gmod_neg["injectSteps"] == [], f"Benign GMod query should not fire: {out_gmod_neg}"
+
+        # Invariant 4: Compact L2 project (<=12 pure-English rules) bypasses BM25 starvation on pure-Chinese query!
+        seen_docs = []
+
+        def high_on_icon(q: str, docs: list, max_len: int) -> list:
+            seen_docs.extend(docs)
+            return [0.91 if "resource ID 3" in d else 0.02 for d in docs]
+
+        out_small_l2 = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_l2",
+                "lastUserInput": "打出来的程序桌面图标换了但窗口左上角还是默认图标怎么回事",
+                "workspacePaths": [str(Path(td) / "mini-app")],
+                "_test_reranker_scorer": high_on_icon,
+            },
+        )
+        assert any("resource ID 3" in d for d in seen_docs), f"Small L2 rule starved before reranker: {seen_docs}"
+        assert out_small_l2["injectSteps"] and "mini-app-icon-id3" in out_small_l2["injectSteps"][0]["systemMessage"]["systemMessage"]
+        # Ensure project slug is NOT echoed into doc prefix
+        assert all(not d.startswith("[mini-app") for d in seen_docs), f"Project slug echoed into doc: {seen_docs}"
+
+        # Invariant 5: COMPETING_STACK_RE matches ASCII stacks adjacent to Chinese characters ('用ffmpeg把')
+        handle_pre_invocation(
+            store,
+            {"conversationId": "c_cjk_stack", "lastUserInput": "在Colab上跑ComfyUI", "workspacePaths": []},
+        )
+        out_ffmpeg = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_cjk_stack",
+                "lastUserInput": "怎么用ffmpeg把本地mp4提取成audio文件",
+                "workspacePaths": [],
+                "_test_reranker_scorer": lambda q, docs, ml: [0.02] * len(docs),
+            },
+        )
+        assert out_ffmpeg["injectSteps"] == [], f"CJK-adjacent ffmpeg failed to suppress comfyui carry: {out_ffmpeg}"
+
+        # Invariant 6: Turn-0 broad setup prompt without issue/risk cue requires proactive >= 0.90 (0.80 stays silent)
+        out_t0_setup = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_t0_broad",
+                "lastUserInput": "帮我在Colab上跑ComfyUI视频生成",
+                "workspacePaths": [],
+                "_test_reranker_scorer": lambda q, docs, ml: [0.80] * len(docs),
+            },
+        )
+        assert out_t0_setup["injectSteps"] == [], f"Broad Turn-0 setup fired prematurely at 0.80: {out_t0_setup}"
+
+        # Fail-open invariant: scorer returning None preserves B0 hits untouched with 0 errors
+        out_failopen = handle_pre_invocation(
+            store,
+            {
+                "conversationId": "c_fo",
+                "lastUserInput": "ComfyUI 生成的视频没有声音",
+                "workspacePaths": [],
+                "_test_reranker_scorer": lambda q, docs, ml: None,
+            },
+        )
+        assert out_failopen["injectSteps"] and "comfyui-fp16-silent-audio" in out_failopen["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
 def main() -> int:
     tests = (
         test_bilingual_recall_and_session_dedup,
@@ -1501,6 +1653,7 @@ def main() -> int:
         test_per_project_isolated_db_session_start_and_brief,
         test_recall_precision_word_boundaries_anchor_gating_and_no_tool_loop_drain,
         test_hook_entrypoint_fail_open_and_latency,
+        test_semantic_reranker_sidecar_and_six_invariants,
     )
     for fn in tests:
         fn()

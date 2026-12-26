@@ -41,6 +41,8 @@ from project_store import (
     resolve_project_identity,
     sanitize_project_slug,
 )
+from reranker_client import spawn_daemon_async
+from semantic_recall import refine_recall_with_reranker
 from store import InstinctStore, _is_noise_error_sig, _split_csv
 
 MAX_INJECTED_CHARS = 900
@@ -120,7 +122,7 @@ SIDE_TANGENT_RE = re.compile(
 )
 
 COMPETING_STACK_RE = re.compile(
-    r"\b(?:chrome|firefox|safari|ffmpeg|nginx|postgres|postgresql|mysql|redis|react|vue|angular|rust|maven|spring|fastapi|django|flutter|swift|webpack|vite|express)\b",
+    r"(?<![a-z0-9])(?:chrome|firefox|safari|ffmpeg|nginx|postgres|postgresql|mysql|redis|react|vue|angular|rust|maven|spring|fastapi|django|flutter|swift|webpack|vite|express)(?![a-z0-9])",
     re.IGNORECASE,
 )
 
@@ -467,6 +469,9 @@ def handle_session_start(store: InstinctStore, payload: Dict[str, Any]) -> Dict[
     if proj_slug:
         _, created = mgr.ensure_project_db(proj_slug, proj_root)
 
+    # Non-blocking async warmup of optional local Cross-Encoder sidecar (no-op if disabled)
+    spawn_daemon_async(store.db_path.parent)
+
     if not proj_slug and not mgr.global_domain_catalog():
         return {"injectSteps": []}
 
@@ -613,15 +618,48 @@ def handle_pre_invocation(store: InstinctStore, payload: Dict[str, Any]) -> Dict
         if pstore is not None and fresh_text.strip()
         else []
     )
-    proj_ids = {it.instinct.id for it in recalled_proj}
     combined_by_id = {it.instinct.id: it for it in recalled_proj}
     for it in recalled_global:
         combined_by_id.setdefault(it.instinct.id, it)
-    recalled = sorted(
+    b0_merged = sorted(
         combined_by_id.values(),
         key=lambda s: (s.score, s.instinct.confidence, s.instinct.hits),
         reverse=True,
-    )[:DEFAULT_TOP_K]
+    )
+
+    # Optional Stage-2 local Cross-Encoder precision gate & colloquial semantic rescue (fail-open to B0)
+    scorer_override = payload.get("_test_reranker_scorer")
+    if fresh_text.strip():
+        already_glob = store.already_injected_ids(conv_id)
+        already_proj = pstore.already_injected_ids(conv_id) if pstore is not None else set()
+        proj_pool = (
+            [r for r in pstore.list_all(include_archived=False) if r.id not in already_proj and r.confidence >= 0.45]
+            if pstore is not None
+            else []
+        )
+        glob_pool = [
+            r for r in store.list_all(include_archived=False)
+            if r.scope.lower() == "global" and r.id not in already_glob and r.confidence >= 0.45
+        ]
+        grounded_toks = set(fresh_tokens) | (
+            set() if suppress_carry_this_turn else {ln.strip().lower() for ln in carried_ctx.splitlines() if ln.strip()}
+        )
+        recalled = refine_recall_with_reranker(
+            config_dir=store.db_path.parent,
+            salient_text=salient_user_text,
+            intent_text=intent_user_text,
+            b0_items=b0_merged,
+            project_rules_pool=proj_pool,
+            global_rules_pool=glob_pool,
+            grounded_tokens=grounded_toks,
+            has_prior_context=bool(prior_ctx.strip() or novel_asst_tokens),
+            suppress_carry=suppress_carry_this_turn,
+            top_k=DEFAULT_TOP_K,
+            scorer_override=scorer_override,
+        )
+    else:
+        recalled = b0_merged[:DEFAULT_TOP_K]
+    proj_ids = {it.instinct.id for it in recalled if it.instinct.scope.lower().startswith("project:")}
 
     ctx_to_save = list(dict.fromkeys(user_tokens + novel_asst_tokens))
     if conv_id and (ctx_to_save or new_step > last_step):

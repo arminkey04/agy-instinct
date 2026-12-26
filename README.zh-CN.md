@@ -117,6 +117,12 @@ python -X utf8 "$CLI" doctor
 # 7. 备份与恢复（导入时自动把 project:* 路由回对应的 projects/<slug>.db）
 python -X utf8 "$CLI" export > backup.json
 python -X utf8 "$CLI" import backup.json --skip-existing
+
+# 8. 可选本地 Cross-Encoder 重排侧车（增强口语召回与降噪；未启用/超时自动 fail-open 退回零依赖）
+python -X utf8 "$CLI" reranker setup --model-dir "/path/to/bge-reranker-base" --mirror hf-mirror
+python -X utf8 "$CLI" reranker smoke
+python -X utf8 "$CLI" reranker status
+python -X utf8 "$CLI" reranker disable
 ```
 
 ---
@@ -139,6 +145,9 @@ agy-instinct/
 │   ├── gateguard.py          # ECC GateGuard 事实强制门禁
 │   ├── hookify.py            # 声明式 hookify.*.local.md 规则加载器
 │   ├── instinct_hook.py      # Fail-open 标准输入输出 Hook 入口
+│   ├── semantic_recall.py    # 可选两阶段 BM25/症状本体 + Cross-Encoder 精排门控（纯标准库）
+│   ├── reranker_client.py    # 纯标准库 fail-open IPC 客户端与 SHA-256 模型安装器
+│   ├── reranker_daemon.py    # 独立本地 ONNX Cross-Encoder 侧车进程（空闲自退、0 显存）
 │   ├── instinct_cli.py       # 运维与 Skill 命令行工具
 │   └── test_instinct.py      # 隔离单元测试与协议测试套件
 ├── README.md                 # 英文说明文档

@@ -117,6 +117,12 @@ python -X utf8 "$CLI" doctor
 # 7. Backup / restore JSON (auto-routes project:* rows into projects/<slug>.db)
 python -X utf8 "$CLI" export > backup.json
 python -X utf8 "$CLI" import backup.json --skip-existing
+
+# 8. Optional local Cross-Encoder reranker sidecar (improves colloquial recall; zero-dep core fails open if disabled)
+python -X utf8 "$CLI" reranker setup --model-dir "/path/to/bge-reranker-base" --mirror hf-mirror
+python -X utf8 "$CLI" reranker smoke
+python -X utf8 "$CLI" reranker status
+python -X utf8 "$CLI" reranker disable
 ```
 
 ---
@@ -139,6 +145,9 @@ agy-instinct/
 │   ├── gateguard.py          # ECC GateGuard fact-forcing PreToolUse gate
 │   ├── hookify.py            # Declarative hookify.*.local.md rule loader
 │   ├── instinct_hook.py      # Fail-open stdin/stdout hook dispatcher
+│   ├── semantic_recall.py    # Optional two-stage BM25/archetype + Cross-Encoder gate (pure stdlib)
+│   ├── reranker_client.py    # Pure-stdlib fail-open IPC client & SHA-256 model setup manager
+│   ├── reranker_daemon.py    # Detached localhost ONNX Cross-Encoder sidecar (idle auto-exit, 0 VRAM)
 │   ├── instinct_cli.py       # Operator & skill CLI
 │   └── test_instinct.py      # Hermetic unit & contract test suite
 ├── README.md                 # English documentation

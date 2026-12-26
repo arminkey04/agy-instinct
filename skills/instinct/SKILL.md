@@ -47,6 +47,7 @@ python -X utf8 "<CLI>" domains
   ```
 - **Deterministic high-risk trap** → add `--hard-guard --guard-tools "write_file,edit_file,run_command" --guard-ext ".sh,.py,.bash" --guard-regex "<bidirectional-regex>" --guard-allow-regex "<safe-flag>"` so both `PreToolUse` and `Stop` chat code-block guards enforce it mechanically.
 - **Strict hygiene**: Never persist credentials, API tokens, PII, or target-specific keys into SQLite.
+- **Bilingual Chinese symptom gloss (for new rules)**: Append a concise 15–25 char Chinese visible-symptom phrase inside `--action` alongside English technical terms (e.g. `中文症状: 导出的视频没有声音`) so colloquial Chinese follow-ups match natively. Never batch-rewrite old rules unnecessarily.
 
 ## Step 3 — Promote & Verify
 
